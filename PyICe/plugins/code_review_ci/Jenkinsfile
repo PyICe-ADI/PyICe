@@ -1,0 +1,46 @@
+pipeline {
+    agent {
+        dockerfile {
+            dir 'PyICe/plugins/code_review_ci'
+            label 'docker'
+            // Jenkins mounts the workspace; give git permission to read it.
+            args '-e HOME=/tmp'
+        }
+    }
+    options { timeout(time: 20, unit: 'MINUTES') }
+    parameters {
+        string(name: 'BASE_REF', defaultValue: '', description: 'Diff against this commit. Blank = last successful build, else HEAD~1')
+        string(name: 'DIFF_FILTER', defaultValue: 'A', description: 'git diff-filter letters: A=added, M=modified')
+    }
+    environment {
+        ANTHROPIC_API_KEY = credentials('anthropic-api-key')
+    }
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                // Need history back to the previous successful commit.
+                sh 'git fetch --unshallow || true'
+                sh 'git config --global --add safe.directory "$WORKSPACE"'
+            }
+        }
+        stage('Claude functional review') {
+            steps {
+                script {
+                    def env_ = []
+                    if (params.BASE_REF) { env_ << "BASE_REF=${params.BASE_REF}" }
+                    env_ << "DIFF_FILTER=${params.DIFF_FILTER}"
+                    withEnv(env_) {
+                        // Exit 1 (bugs found) marks UNSTABLE rather than failing hard; exit 2 (setup) fails.
+                        def rc = sh(returnStatus: true, script: 'bash PyICe/plugins/code_review_ci/run_review.sh')
+                        if (rc == 1) { unstable('Claude found likely functional errors; see review.txt') }
+                        else if (rc != 0) { error("run_review.sh failed with exit code ${rc}") }
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always { archiveArtifacts artifacts: 'review.txt', allowEmptyArchive: true }
+    }
+}
