@@ -6,7 +6,7 @@
 #   BASE_REF        commit to diff against. Default: $GIT_PREVIOUS_SUCCESSFUL_COMMIT, else HEAD~1
 #   DIFF_FILTER     git --diff-filter letters. Default: A (added). Use AM to include modified.
 #   MAX_FILES       cap on files per run (cost control). Default: 25
-#   ANTHROPIC_API_KEY  required
+#   CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY  (one required)
 # Exit: 0 = pass / nothing to review, 1 = review found likely bugs, 2 = setup error
 set -euo pipefail
 
@@ -15,7 +15,7 @@ BASE_REF="${BASE_REF:-${GIT_PREVIOUS_SUCCESSFUL_COMMIT:-HEAD~1}}"
 DIFF_FILTER="${DIFF_FILTER:-A}"
 MAX_FILES="${MAX_FILES:-25}"
 
-[[ -n "${ANTHROPIC_API_KEY:-}" ]] || { echo "ANTHROPIC_API_KEY not set" >&2; exit 2; }
+[[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ]] || { echo "Set CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY" >&2; exit 2; }
 [[ -f "$SKILL_SRC" ]] || { echo "Missing $SKILL_SRC" >&2; exit 2; }
 
 # Install the skill where Claude Code discovers project skills.

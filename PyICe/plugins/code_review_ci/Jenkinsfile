@@ -13,7 +13,7 @@ pipeline {
         string(name: 'DIFF_FILTER', defaultValue: 'A', description: 'git diff-filter letters: A=added, M=modified')
     }
     environment {
-        ANTHROPIC_API_KEY = credentials('anthropic-api-key')
+        CLAUDE_CODE_OAUTH_TOKEN = credentials('CLAUDE_CODE_OAUTH_TOKEN')
     }
     stages {
         stage('Checkout') {
