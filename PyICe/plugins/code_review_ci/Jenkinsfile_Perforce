@@ -1,6 +1,15 @@
-// Perforce variant of the Claude functional-review job, modeled on Morpheus Jenkinsfile_Lint_Trigger.
-// Copy this folder's files (Dockerfile, SKILL.md, run_review.sh, this file) into the workspace's Jenkins/ directory.
-// Expects the same job env as the lint trigger: P4_PORT, P4_USER, P4_CLIENT, P4_TICKET.
+// Perforce variant of the Claude functional-review job. Project-agnostic template.
+//
+// A project needs only:
+//   1. this file (as its Jenkinsfile; set the job's Script Path to it),
+//   2. a copy of PyICe's Dockerfile saved as Dockerfile_Review, next to it in the workspace's Jenkins/ folder,
+//   3. (optional) pyice_review_rules.md in the workspace root with project-specific review rules
+//      (see review_rules.example.md).
+// SKILL.md and run_review.sh are NOT copied: the image pip-installs PyICe (PYICE_SPEC below) and
+// this file runs them from the installed package. Pin PYICE_SPEC to a tag to control updates.
+//
+// Expects job env: P4_PORT, P4_USER, P4_CLIENT, P4_TICKET, and Jenkins credential CLAUDE_CODE_OAUTH_TOKEN.
+// Adjust the cert mount/bundle path, agent label and timeout below for your site.
 
 def getChangedPyFiles(currentBuild, boolean addedOnly) {
     def depotFiles = []
@@ -50,14 +59,15 @@ def getChangedPyAuthors(currentBuild) {
 pipeline {
   agent {
     dockerfile {
-      filename 'Dockerfile'
+      filename 'Dockerfile_Review'
       dir 'Jenkins'
       label 'docker'
-      additionalBuildArgs '--no-cache'
+      additionalBuildArgs '--no-cache --build-arg PYICE_SPEC=git+https://github.com/PyICe-ADI/PyICe'
       args '-e HOME=/tmp -v /etc/pki/ca-trust:/tmp/adi_certs/'
     }
   }
   parameters {
+    string(name: 'OWNER_EMAIL', defaultValue: '', description: 'Job owner. Always emailed on findings and on job failure. Blank = commit authors only.')
     string(name: 'FILES_OVERRIDE', defaultValue: '', description: 'Manual run: comma-separated workspace paths to review. Skips the Perforce change-set lookup and emails only the job owner.')
     booleanParam(name: 'ADDED_ONLY', defaultValue: true, description: 'Review only newly added files (uncheck to include edited files)')
   }
@@ -99,7 +109,11 @@ pipeline {
       steps {
         script {
           // Exit 1 = likely bugs found -> UNSTABLE (and email authors). Exit 2 = setup problem -> fail.
-          def rc = sh(returnStatus: true, script: 'FILES_LIST=review_files.txt bash Jenkins/run_review.sh')
+          // Shared review files live in the pip-installed PyICe package (found without importing it).
+          def rc = sh(returnStatus: true, script: '''
+            REVIEW_DIR=$(python -c "import importlib.util as u,os;print(os.path.join(os.path.dirname(u.find_spec('PyICe').origin),'plugins','code_review_ci'))")
+            FILES_LIST=review_files.txt bash "$REVIEW_DIR/run_review.sh"
+          ''')
           if (rc == 1) { unstable('Claude found likely functional errors; see review.txt') }
           else if (rc != 0) { error("run_review.sh failed with exit code ${rc}") }
         }
@@ -111,22 +125,28 @@ pipeline {
     // Only email on negative findings, to the commit authors plus the job owner.
     unstable {
       script {
-        def recipients = (["russell.mcfadden@analog.com"] + (env.REVIEW_RECIPIENTS ?: '').split(',').toList()).findAll{it}.unique().join(',')
-        emailext (
-          to: recipients,
-          subject: '[Claude Code Review] Possible functional errors in new Python files',
-          mimeType: 'text/plain',
-          body: 'Claude flagged possible functional errors in files you added. This is an automated review and may contain false positives.\n\nBuild: $BUILD_URL\n\n${FILE, path="review.txt"}',
-          attachmentsPattern: 'review.txt'
-        )
+        def recipients = ([params.OWNER_EMAIL] + (env.REVIEW_RECIPIENTS ?: '').split(',').toList()).findAll{it}.unique().join(',')
+        if (recipients) {
+          emailext (
+            to: recipients,
+            subject: '[Claude Code Review] Possible functional errors in new Python files',
+            mimeType: 'text/plain',
+            body: 'Claude flagged possible functional errors in files you added. This is an automated review and may contain false positives.\n\nBuild: $BUILD_URL\n\n${FILE, path="review.txt"}',
+            attachmentsPattern: 'review.txt'
+          )
+        }
       }
     }
     failure {
-      emailext (
-        to: "russell.mcfadden@analog.com",
-        subject: '[Claude Code Review] Job failed',
-        body: 'The review job itself failed (not a code finding). See $BUILD_URL'
-      )
+      script {
+        if (params.OWNER_EMAIL) {
+          emailext (
+            to: params.OWNER_EMAIL,
+            subject: '[Claude Code Review] Job failed',
+            body: 'The review job itself failed (not a code finding). See $BUILD_URL'
+          )
+        }
+      }
     }
   }
 }

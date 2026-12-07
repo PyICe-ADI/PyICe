@@ -49,9 +49,13 @@ Never execute the code under review. You only have read-only tools.
      the *result* of a call (`read_function=ch.read()`, `write_function=ch.write(v)`) is a bug.
      Lambdas created in a loop that capture the loop variable late. `reconfigure()` called from
      `collect()` or `plot()` instead of `customize()`. `value` that is clearly the old value.
-   - **Bench state changed but never restored**: `collect()` writes persistent settings
-     (supplies, DUT registers, modes) with no `reconfigure()` for them and no restore at the
-     end, which leaks state into the next test in the suite.
+   - **Bench state changed but never restored**: only for channels that drive the DUT or shared
+     bench hardware (supplies, loads, clocks, DUT registers, modes). Report when `collect()`
+     leaves such a channel at a non-default value with no `reconfigure()` for it and no restore
+     at the end, since that leaks state into the next test in the suite. Do NOT report
+     virtual/dummy channels, derived or computed values written only so they can be logged
+     (e.g. a calculated `vout` column), or measurement-only channels. If cleanup could
+     plausibly happen in project-level startup/cleanup code you cannot see, do not report it.
    - **Per-temperature assumptions**: `collect()` runs once per temperature. Setting the
      temperature channel itself, creating/dropping/deleting the database or table, or
      assuming it runs only once will break multi-temperature runs.
@@ -61,8 +65,9 @@ Never execute the code under review. You only have read-only tools.
    - **`plot()` problems**: plots created but never added to a `Page`/saved/returned; a query
      against a table name other than `self.table_name`; data queried but the result unused;
      `plot()` that collects data or writes to the bench (it must work from stored data only).
-   - **`evaluate_results()` problems**: a test name that is never declared (no `declare_test()`
-     and not in `get_test_limits()`), or declared twice with different limits (raises);
+   - **`evaluate_results()` problems**: a test declared twice with different limits (raises).
+     Do NOT report a test name as "undeclared" or "missing limits": limits can legitimately come
+     from the project's own `get_test_limits()`, which you cannot see. Also check:
      values computed into a local variable but never passed to
      `evaluate`/`evaluate_query`/`evaluate_rawdata`/`evaluate_db`; `evaluate_query` or
      `evaluate_db` with the value not in the first column (conditions must follow it);
@@ -72,6 +77,12 @@ Never execute the code under review. You only have read-only tools.
    - **`build_a_bench()`**: only the first test's version is used. Flag instruments added to
      the bench by a later test in the same suite, and instrument channels that a test uses
      but nothing creates.
+
+## Project-specific rules
+
+The caller may append "Additional project-specific review rules" after the file list.
+Apply them in addition to everything above, with the same confidence bar and the same
+output format. If a project rule conflicts with a rule above, the project rule wins.
 
 ## How to judge
 

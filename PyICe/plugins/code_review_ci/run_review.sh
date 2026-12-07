@@ -8,6 +8,8 @@
 #   MAX_FILES       cap on files per run (cost control). Default: 25
 #   FILES_LIST      path to a text file of files to review, one per line. If set, git is not used
 #                   (for Perforce or any non-git workspace).
+#   REVIEW_RULES_FILE  optional project-specific extra review rules (markdown). Default:
+#                   ./pyice_review_rules.md if it exists. See review_rules.example.md.
 #   CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY  (optional locally if logged in; required in CI)
 # Exit: 0 = pass / nothing to review, 1 = review found likely bugs, 2 = setup error
 set -euo pipefail
@@ -37,8 +39,22 @@ fi
 printf 'Reviewing %d file(s) since %s:\n' "${#FILES[@]}" "$BASE_REF"
 printf '  %s\n' "${FILES[@]}"
 
+PROMPT="/python-functional-review ${FILES[*]}"
+RULES_FILE="${REVIEW_RULES_FILE:-pyice_review_rules.md}"
+if [[ -f "$RULES_FILE" ]]; then
+  echo "Applying project-specific rules from $RULES_FILE"
+  PROMPT="$PROMPT
+
+Additional project-specific review rules (apply these in addition to the standard checks,
+and report violations in the same output format):
+
+$(cat "$RULES_FILE")"
+elif [[ -n "${REVIEW_RULES_FILE:-}" ]]; then
+  echo "REVIEW_RULES_FILE=$REVIEW_RULES_FILE not found" >&2; exit 2
+fi
+
 # Read-only tools only: the model never executes the code under review.
-claude -p "/python-functional-review ${FILES[*]}" \
+claude -p "$PROMPT" \
   --allowedTools "Read,Grep,Glob" \
   --max-turns 40 \
   --output-format text | tee review.txt

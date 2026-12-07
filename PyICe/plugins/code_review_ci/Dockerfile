@@ -1,4 +1,4 @@
-# Image for the Claude functional-review job. Based on the same Python image as the Morpheus lint jobs.
+# Image for the Claude functional-review job (Python + Node + Claude Code CLI + p4 client).
 #   docker build -t pyice-code-review PyICe/plugins/code_review_ci
 FROM python:3.10.16-bookworm
 
@@ -13,6 +13,12 @@ RUN npm install -g @anthropic-ai/claude-code && claude --version
 # p4 client, only used by the Jenkinsfile to map depot paths and look up author emails.
 RUN wget -q https://cdist2.perforce.com/perforce/r24.2/bin.linux26x86_64/p4 -O /usr/local/bin/p4 && \
     chmod +x /usr/local/bin/p4
+
+# Optional: install PyICe into the image so a project's Jenkinsfile can find the shared review
+# files (SKILL.md, run_review.sh) in the installed package. Pin a tag/branch to control updates:
+#   --build-arg PYICE_SPEC=git+https://github.com/PyICe-ADI/PyICe@<tag>
+ARG PYICE_SPEC=""
+RUN if [ -n "$PYICE_SPEC" ]; then python -m pip install "$PYICE_SPEC" pip_system_certs; fi
 
 # At run time Jenkins mounts the workspace and the ADI certs (see Jenkinsfile_Perforce args).
 ENV NODE_EXTRA_CA_CERTS=/tmp/adi_certs/extracted/pem/tls-ca-bundle.pem
