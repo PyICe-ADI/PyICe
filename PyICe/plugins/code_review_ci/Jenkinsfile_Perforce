@@ -58,6 +58,7 @@ pipeline {
     }
   }
   parameters {
+    string(name: 'FILES_OVERRIDE', defaultValue: '', description: 'Manual run: comma-separated workspace paths to review. Skips the Perforce change-set lookup and emails only the job owner.')
     booleanParam(name: 'ADDED_ONLY', defaultValue: true, description: 'Review only newly added files (uncheck to include edited files)')
   }
   environment {
@@ -72,8 +73,14 @@ pipeline {
       steps {
         withEnv(["P4PORT=${P4_PORT}", "P4USER=${P4_USER}", "P4CLIENT=${P4_CLIENT}", "P4PASSWD=${P4_TICKET}"]) {
           script {
-            def pyFiles = getChangedPyFiles(currentBuild, params.ADDED_ONLY)
-            env.REVIEW_RECIPIENTS = getChangedPyAuthors(currentBuild).join(',')
+            def pyFiles
+            if (params.FILES_OVERRIDE?.trim()) {
+              pyFiles = params.FILES_OVERRIDE.split(',').collect { it.trim() }.findAll { it }
+              env.REVIEW_RECIPIENTS = ''
+            } else {
+              pyFiles = getChangedPyFiles(currentBuild, params.ADDED_ONLY)
+              env.REVIEW_RECIPIENTS = getChangedPyAuthors(currentBuild).join(',')
+            }
             if (pyFiles.isEmpty()) {
               echo 'No new Python files since last successful build.'
               currentBuild.result = 'NOT_BUILT'
