@@ -53,7 +53,7 @@ def getReviewTargets(currentBuild, boolean addedOnly) {
                 if (!localPath) { continue }
                 if (!emailByUser.containsKey(username)) { emailByUser[username] = lookupEmail(username) }
                 if (!files.contains(localPath)) { files.add(localPath) }
-                def line = "${emailByUser[username]}	${localPath}".toString()
+                def line = "${emailByUser[username]}\t${localPath}".toString()
                 if (!authorLines.contains(line)) { authorLines.add(line) }
             }
         }
