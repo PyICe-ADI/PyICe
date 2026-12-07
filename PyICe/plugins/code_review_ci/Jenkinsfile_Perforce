@@ -11,10 +11,34 @@
 // Expects job env: P4_PORT, P4_USER, P4_CLIENT, P4_TICKET, and Jenkins credential CLAUDE_CODE_OAUTH_TOKEN.
 // Adjust the cert mount/bundle path, agent label and timeout below for your site.
 
-def getChangedPyFiles(currentBuild, boolean addedOnly) {
-    def depotFiles = []
+// Shell snippet that sets REVIEW_DIR to the shared review files in the pip-installed PyICe package.
+def reviewDirLookup() {
+    return '''REVIEW_DIR=$(python -c "import importlib.util as u,os;print(os.path.join(os.path.dirname(u.find_spec('PyICe').origin),'plugins','code_review_ci'))")'''
+}
+
+def lookupLocalPath(String depotPath) {
+    def whereOutput = sh(script: "p4 -ztag where '${depotPath}'", returnStdout: true).trim()
+    return whereOutput.readLines().find { it.startsWith('... path ') }?.replace('... path ', '')
+}
+
+def lookupEmail(String username) {
+    def userSpec = sh(script: "p4 user -o '${username}'", returnStdout: true).trim()
+    def emailLine = userSpec.readLines().find { it.startsWith('Email:') }
+    def email = emailLine?.replaceFirst(/^Email:\s+/, '')
+    return email ?: "${username}@analog.com"
+}
+
+// Returns [files: [local paths to review], authorLines: ["email<TAB>local path", ...]].
+// A file is attributed only to the author(s) of the change that matched the filter, so with
+// addedOnly the person who added a file owns its findings, not later editors.
+def getReviewTargets(currentBuild, boolean addedOnly) {
+    def localByDepot = [:]
+    def emailByUser = [:]
+    def files = []
+    def authorLines = []
     for (changeLogSet in currentBuild.changeSets) {
         for (entry in changeLogSet.getItems()) {
+            def username = entry.getAuthor().getId()
             for (file in entry.getAffectedFiles()) {
                 if (!file.getPath().endsWith('.py')) { continue }
                 if (addedOnly) {
@@ -23,37 +47,18 @@ def getChangedPyFiles(currentBuild, boolean addedOnly) {
                     try { action = file.getAction().toString().toLowerCase() } catch (Exception e) { action = 'add' }
                     if (!(action.contains('add') || action.contains('branch'))) { continue }
                 }
-                depotFiles.add(file.getPath())
+                def depotPath = file.getPath()
+                if (!localByDepot.containsKey(depotPath)) { localByDepot[depotPath] = lookupLocalPath(depotPath) }
+                def localPath = localByDepot[depotPath]
+                if (!localPath) { continue }
+                if (!emailByUser.containsKey(username)) { emailByUser[username] = lookupEmail(username) }
+                if (!files.contains(localPath)) { files.add(localPath) }
+                def line = "${emailByUser[username]}	${localPath}".toString()
+                if (!authorLines.contains(line)) { authorLines.add(line) }
             }
         }
     }
-    depotFiles = depotFiles.unique()
-    def localFiles = []
-    for (depotPath in depotFiles) {
-        def whereOutput = sh(script: "p4 -ztag where '${depotPath}'", returnStdout: true).trim()
-        def localPath = whereOutput.readLines().find { it.startsWith('... path ') }?.replace('... path ', '')
-        if (localPath) { localFiles.add(localPath) }
-    }
-    return localFiles
-}
-
-def getChangedPyAuthors(currentBuild) {
-    def usernames = [] as Set
-    for (changeLogSet in currentBuild.changeSets) {
-        for (entry in changeLogSet.getItems()) {
-            if (entry.getAffectedFiles().any { it.getPath().endsWith('.py') }) {
-                usernames.add(entry.getAuthor().getId())
-            }
-        }
-    }
-    def emails = []
-    for (username in usernames) {
-        def userSpec = sh(script: "p4 user -o '${username}'", returnStdout: true).trim()
-        def emailLine = userSpec.readLines().find { it.startsWith('Email:') }
-        def email = emailLine?.replaceFirst(/^Email:\s+/, '')
-        emails.add(email ?: "${username}@analog.com")
-    }
-    return emails
+    return [files: files, authorLines: authorLines]
 }
 
 pipeline {
@@ -67,8 +72,8 @@ pipeline {
     }
   }
   parameters {
-    string(name: 'OWNER_EMAIL', defaultValue: '', description: 'Job owner. Always emailed on findings and on job failure. Blank = commit authors only.')
-    string(name: 'FILES_OVERRIDE', defaultValue: '', description: 'Manual run: comma-separated workspace paths to review. Skips the Perforce change-set lookup and emails only the job owner.')
+    string(name: 'OWNER_EMAIL', defaultValue: '', description: 'Job owner. Gets the full report on findings and a notice if the job fails. Commit authors get only their own files. Blank = authors only.')
+    string(name: 'FILES_OVERRIDE', defaultValue: '', description: 'Manual run: comma-separated workspace paths to review. Skips the Perforce change-set lookup, so only the job owner is emailed.')
     booleanParam(name: 'ADDED_ONLY', defaultValue: true, description: 'Review only newly added files (uncheck to include edited files)')
   }
   environment {
@@ -84,13 +89,16 @@ pipeline {
         withEnv(["P4PORT=${P4_PORT}", "P4USER=${P4_USER}", "P4CLIENT=${P4_CLIENT}", "P4PASSWD=${P4_TICKET}"]) {
           script {
             def pyFiles
+            def authorLines = []
             if (params.FILES_OVERRIDE?.trim()) {
+              // Manual run: no Perforce lookup, so no per-author emails (owner only).
               pyFiles = params.FILES_OVERRIDE.split(',').collect { it.trim() }.findAll { it }
-              env.REVIEW_RECIPIENTS = ''
             } else {
-              pyFiles = getChangedPyFiles(currentBuild, params.ADDED_ONLY)
-              env.REVIEW_RECIPIENTS = getChangedPyAuthors(currentBuild).join(',')
+              def targets = getReviewTargets(currentBuild, params.ADDED_ONLY)
+              pyFiles = targets.files
+              authorLines = targets.authorLines
             }
+            writeFile file: 'author_files.tsv', text: authorLines.join('\n')
             if (pyFiles.isEmpty()) {
               echo 'No new Python files since last successful build.'
               currentBuild.result = 'NOT_BUILT'
@@ -110,8 +118,7 @@ pipeline {
         script {
           // Exit 1 = likely bugs found -> UNSTABLE (and email authors). Exit 2 = setup problem -> fail.
           // Shared review files live in the pip-installed PyICe package (found without importing it).
-          def rc = sh(returnStatus: true, script: '''
-            REVIEW_DIR=$(python -c "import importlib.util as u,os;print(os.path.join(os.path.dirname(u.find_spec('PyICe').origin),'plugins','code_review_ci'))")
+          def rc = sh(returnStatus: true, script: reviewDirLookup() + '''
             FILES_LIST=review_files.txt bash "$REVIEW_DIR/run_review.sh"
           ''')
           if (rc == 1) { unstable('Claude found likely functional errors; see review.txt') }
@@ -121,18 +128,35 @@ pipeline {
     }
   }
   post {
-    always { archiveArtifacts artifacts: 'review.txt, review_files.txt', allowEmptyArchive: true }
-    // Only email on negative findings, to the commit authors plus the job owner.
+    always { archiveArtifacts artifacts: 'review.txt, review_files.txt, author_files.tsv, review_by_author/*', allowEmptyArchive: true }
+    // Only email on negative findings. The owner gets the full review; each commit author gets only
+    // the findings for the files they added.
     unstable {
       script {
-        def recipients = ([params.OWNER_EMAIL] + (env.REVIEW_RECIPIENTS ?: '').split(',').toList()).findAll{it}.unique().join(',')
-        if (recipients) {
+        def owner = params.OWNER_EMAIL?.trim()
+        if (owner) {
           emailext (
-            to: recipients,
-            subject: '[Claude Code Review] Possible functional errors in new Python files',
+            to: owner,
+            subject: '[Claude Code Review] Possible functional errors in new Python files (full report)',
             mimeType: 'text/plain',
-            body: 'Claude flagged possible functional errors in files you added. This is an automated review and may contain false positives.\n\nBuild: $BUILD_URL\n\n${FILE, path="review.txt"}',
+            body: 'Claude flagged possible functional errors. This is the full report; authors received only their own files. Automated review, may contain false positives.\n\nBuild: $BUILD_URL\n\n${FILE, path="review.txt"}',
             attachmentsPattern: 'review.txt'
+          )
+        }
+        sh reviewDirLookup() + '''
+          python "$REVIEW_DIR/split_review.py" review.txt author_files.tsv review_by_author
+        '''
+        def index = readFile('review_by_author/index.tsv').trim()
+        for (line in (index ? index.readLines() : [])) {
+          def parts = line.split('\t')
+          def email = parts[0]
+          def reportFile = parts[1]
+          if (owner && email.equalsIgnoreCase(owner)) { continue }   // already has the full report
+          emailext (
+            to: email,
+            subject: '[Claude Code Review] Possible functional errors in files you added',
+            mimeType: 'text/plain',
+            body: 'Claude flagged possible functional errors in files you added. This is an automated review and may contain false positives.\n\nBuild: $BUILD_URL\n\n${FILE, path="review_by_author/' + reportFile + '"}'
           )
         }
       }

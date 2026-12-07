@@ -1,0 +1,92 @@
+"""Split a Claude review (review.txt) into one report per commit author.
+
+Usage: python split_review.py REVIEW_TXT AUTHOR_FILES_TSV OUT_DIR
+
+AUTHOR_FILES_TSV has one ``email<TAB>path`` line per file an author added. For every author who has
+at least one finding in a file they added, writes ``OUT_DIR/<n>.txt`` containing only those sections,
+plus ``OUT_DIR/index.tsv`` with ``email<TAB>filename`` lines. Authors with no findings get no entry.
+
+Sections in the review start with ``### <path>``. The ``### Clean`` section and the final
+``VERDICT:`` line are not included in per-author reports.
+"""
+import os
+import sys
+
+
+def _norm(path):
+    return path.strip().replace('\\', '/').strip('`').lstrip('./')
+
+
+def paths_match(a, b):
+    """True if two paths refer to the same file, allowing one to be a suffix (relative vs absolute)."""
+    a, b = _norm(a), _norm(b)
+    if not a or not b:
+        return False
+    return a == b or a.endswith('/' + b) or b.endswith('/' + a)
+
+
+def parse_sections(text):
+    """Return a list of (header_path, body_text) for each ``### path`` section, minus VERDICT lines."""
+    sections = []
+    header, body = None, []
+    for line in text.splitlines():
+        if line.startswith('### '):
+            if header is not None:
+                sections.append((header, '\n'.join(body).rstrip()))
+            header, body = line[4:].strip(), []
+        elif line.startswith('VERDICT:'):
+            continue
+        elif header is not None:
+            body.append(line)
+    if header is not None:
+        sections.append((header, '\n'.join(body).rstrip()))
+    return [(h, b) for h, b in sections if h.lower() != 'clean']
+
+
+def read_author_files(path):
+    """Return {email: [paths]} from a tab-separated file."""
+    authors = {}
+    if not os.path.exists(path):
+        return authors
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.rstrip('\n')
+            if not line.strip() or '\t' not in line:
+                continue
+            email, file_path = line.split('\t', 1)
+            authors.setdefault(email.strip(), []).append(file_path.strip())
+    return authors
+
+
+def split(review_text, authors):
+    """Return {email: report_text} for authors with at least one finding in their own files."""
+    sections = parse_sections(review_text)
+    reports = {}
+    for email, files in authors.items():
+        mine = [(h, b) for h, b in sections if any(paths_match(h, f) for f in files)]
+        if mine:
+            reports[email] = '\n\n'.join(f'### {h}\n{b}' for h, b in mine)
+    return reports
+
+
+def main(argv):
+    if len(argv) != 4:
+        print(__doc__)
+        return 2
+    review_path, tsv_path, out_dir = argv[1:]
+    with open(review_path, encoding='utf-8') as f:
+        review = f.read()
+    reports = split(review, read_author_files(tsv_path))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, 'index.tsv'), 'w', encoding='utf-8') as index:
+        for n, (email, report) in enumerate(sorted(reports.items())):
+            name = f'{n}.txt'
+            with open(os.path.join(out_dir, name), 'w', encoding='utf-8') as f:
+                f.write(report + '\n')
+            index.write(f'{email}\t{name}\n')
+    print(f'Wrote {len(reports)} per-author report(s) to {out_dir}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
