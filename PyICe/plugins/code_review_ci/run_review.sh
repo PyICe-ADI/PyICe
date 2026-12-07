@@ -6,11 +6,13 @@
 #   BASE_REF        commit to diff against. Default: $GIT_PREVIOUS_SUCCESSFUL_COMMIT, else HEAD~1
 #   DIFF_FILTER     git --diff-filter letters. Default: A (added). Use AM to include modified.
 #   MAX_FILES       cap on files per run (cost control). Default: 25
+#   FILES_LIST      path to a text file of files to review, one per line. If set, git is not used
+#                   (for Perforce or any non-git workspace).
 #   CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY  (optional locally if logged in; required in CI)
 # Exit: 0 = pass / nothing to review, 1 = review found likely bugs, 2 = setup error
 set -euo pipefail
 
-SKILL_SRC="PyICe/plugins/code_review_ci/SKILL.md"
+SKILL_SRC="${SKILL_SRC:-$(cd "$(dirname "$0")" && pwd)/SKILL.md}"
 BASE_REF="${BASE_REF:-${GIT_PREVIOUS_SUCCESSFUL_COMMIT:-HEAD~1}}"
 DIFF_FILTER="${DIFF_FILTER:-A}"
 MAX_FILES="${MAX_FILES:-25}"
@@ -18,11 +20,16 @@ MAX_FILES="${MAX_FILES:-25}"
 [[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ]] || echo "Note: no CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY set; relying on existing claude login." >&2
 [[ -f "$SKILL_SRC" ]] || { echo "Missing $SKILL_SRC" >&2; exit 2; }
 
-# Install the skill where Claude Code discovers project skills.
-mkdir -p .claude/skills/python-functional-review
-cp "$SKILL_SRC" .claude/skills/python-functional-review/SKILL.md
+# Install the skill at user level (keeps the workspace, which may be Perforce, clean).
+mkdir -p "$HOME/.claude/skills/python-functional-review"
+cp "$SKILL_SRC" "$HOME/.claude/skills/python-functional-review/SKILL.md"
 
-mapfile -t FILES < <(git diff --name-only --diff-filter="$DIFF_FILTER" "$BASE_REF" HEAD -- '*.py' | head -n "$MAX_FILES")
+if [[ -n "${FILES_LIST:-}" ]]; then
+  mapfile -t FILES < <(grep -E '\.py$' "$FILES_LIST" | head -n "$MAX_FILES" || true)
+  BASE_REF="$FILES_LIST"
+else
+  mapfile -t FILES < <(git diff --name-only --diff-filter="$DIFF_FILTER" "$BASE_REF" HEAD -- '*.py' | head -n "$MAX_FILES")
+fi
 if [[ ${#FILES[@]} -eq 0 ]]; then
   echo "No $DIFF_FILTER Python files since $BASE_REF. Nothing to review."
   exit 0

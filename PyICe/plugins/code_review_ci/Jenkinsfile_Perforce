@@ -1,0 +1,125 @@
+// Perforce variant of the Claude functional-review job, modeled on Morpheus Jenkinsfile_Lint_Trigger.
+// Copy this folder's files (Dockerfile, SKILL.md, run_review.sh, this file) into the workspace's Jenkins/ directory.
+// Expects the same job env as the lint trigger: P4_PORT, P4_USER, P4_CLIENT, P4_TICKET.
+
+def getChangedPyFiles(currentBuild, boolean addedOnly) {
+    def depotFiles = []
+    for (changeLogSet in currentBuild.changeSets) {
+        for (entry in changeLogSet.getItems()) {
+            for (file in entry.getAffectedFiles()) {
+                if (!file.getPath().endsWith('.py')) { continue }
+                if (addedOnly) {
+                    // Assumes the P4 plugin exposes the action; if not, fall back to all changed files.
+                    def action = ''
+                    try { action = file.getAction().toString().toLowerCase() } catch (Exception e) { action = 'add' }
+                    if (!(action.contains('add') || action.contains('branch'))) { continue }
+                }
+                depotFiles.add(file.getPath())
+            }
+        }
+    }
+    depotFiles = depotFiles.unique()
+    def localFiles = []
+    for (depotPath in depotFiles) {
+        def whereOutput = sh(script: "p4 -ztag where '${depotPath}'", returnStdout: true).trim()
+        def localPath = whereOutput.readLines().find { it.startsWith('... path ') }?.replace('... path ', '')
+        if (localPath) { localFiles.add(localPath) }
+    }
+    return localFiles
+}
+
+def getChangedPyAuthors(currentBuild) {
+    def usernames = [] as Set
+    for (changeLogSet in currentBuild.changeSets) {
+        for (entry in changeLogSet.getItems()) {
+            if (entry.getAffectedFiles().any { it.getPath().endsWith('.py') }) {
+                usernames.add(entry.getAuthor().getId())
+            }
+        }
+    }
+    def emails = []
+    for (username in usernames) {
+        def userSpec = sh(script: "p4 user -o '${username}'", returnStdout: true).trim()
+        def emailLine = userSpec.readLines().find { it.startsWith('Email:') }
+        def email = emailLine?.replaceFirst(/^Email:\s+/, '')
+        emails.add(email ?: "${username}@analog.com")
+    }
+    return emails
+}
+
+pipeline {
+  agent {
+    dockerfile {
+      filename 'Dockerfile'
+      dir 'Jenkins'
+      label 'docker'
+      additionalBuildArgs '--no-cache'
+      args '-e HOME=/tmp -v /etc/pki/ca-trust:/tmp/adi_certs/'
+    }
+  }
+  parameters {
+    booleanParam(name: 'ADDED_ONLY', defaultValue: true, description: 'Review only newly added files (uncheck to include edited files)')
+  }
+  environment {
+    CLAUDE_CODE_OAUTH_TOKEN = credentials('CLAUDE_CODE_OAUTH_TOKEN')
+    REQUESTS_CA_BUNDLE = '/tmp/adi_certs/extracted/pem/tls-ca-bundle.pem'
+  }
+  options {
+    timeout(time: 30, unit: 'MINUTES')
+  }
+  stages {
+    stage('Gather New Python Files') {
+      steps {
+        withEnv(["P4PORT=${P4_PORT}", "P4USER=${P4_USER}", "P4CLIENT=${P4_CLIENT}", "P4PASSWD=${P4_TICKET}"]) {
+          script {
+            def pyFiles = getChangedPyFiles(currentBuild, params.ADDED_ONLY)
+            env.REVIEW_RECIPIENTS = getChangedPyAuthors(currentBuild).join(',')
+            if (pyFiles.isEmpty()) {
+              echo 'No new Python files since last successful build.'
+              currentBuild.result = 'NOT_BUILT'
+              env.HAS_PY_FILES = 'false'
+            } else {
+              writeFile file: 'review_files.txt', text: pyFiles.join('\n')
+              env.HAS_PY_FILES = 'true'
+              echo "Python files to review:\n${pyFiles.join('\n')}"
+            }
+          }
+        }
+      }
+    }
+    stage('Claude functional review') {
+      when { expression { return env.HAS_PY_FILES == 'true' } }
+      steps {
+        script {
+          // Exit 1 = likely bugs found -> UNSTABLE (and email authors). Exit 2 = setup problem -> fail.
+          def rc = sh(returnStatus: true, script: 'FILES_LIST=review_files.txt bash Jenkins/run_review.sh')
+          if (rc == 1) { unstable('Claude found likely functional errors; see review.txt') }
+          else if (rc != 0) { error("run_review.sh failed with exit code ${rc}") }
+        }
+      }
+    }
+  }
+  post {
+    always { archiveArtifacts artifacts: 'review.txt, review_files.txt', allowEmptyArchive: true }
+    // Only email on negative findings, to the commit authors plus the job owner.
+    unstable {
+      script {
+        def recipients = (["russell.mcfadden@analog.com"] + (env.REVIEW_RECIPIENTS ?: '').split(',').toList()).findAll{it}.unique().join(',')
+        emailext (
+          to: recipients,
+          subject: '[Claude Code Review] Possible functional errors in new Python files',
+          mimeType: 'text/plain',
+          body: 'Claude flagged possible functional errors in files you added. This is an automated review and may contain false positives.\n\nBuild: $BUILD_URL\n\n${FILE, path="review.txt"}',
+          attachmentsPattern: 'review.txt'
+        )
+      }
+    }
+    failure {
+      emailext (
+        to: "russell.mcfadden@analog.com",
+        subject: '[Claude Code Review] Job failed',
+        body: 'The review job itself failed (not a code finding). See $BUILD_URL'
+      )
+    }
+  }
+}
