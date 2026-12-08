@@ -88,7 +88,7 @@ for (( i = 0; i < TOTAL; i += BATCH_SIZE )); do
     --allowedTools "Read,Grep,Glob" \
     --max-turns 60 \
     --output-format text > "$OUT" || rc=$?
-  cat "$OUT"
+  grep -v -E '^VERDICT: ' "$OUT" || true   # per-batch verdicts are folded into the final one below
 
   if (( rc != 0 )); then
     echo "claude exited with $rc on batch starting at file $(( i + 1 )); review incomplete." >&2

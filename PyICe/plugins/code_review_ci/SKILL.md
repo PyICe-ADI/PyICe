@@ -92,6 +92,9 @@ output format. If a project rule conflicts with a rule above, the project rule w
   intentional, do not report it. Do not pad the report.
 - For P.I.E. checks, if you cannot see the project's own `Test_Template`, do not assume a
   method is missing; only report when the code itself shows the mistake.
+- If, while writing a finding, you conclude it is not worth reporting (for example "this is a
+  dummy channel, so I'm not flagging it"), delete it. Never list a finding you argue against;
+  every listed finding counts toward a FAIL verdict and is emailed to the author.
 - Do not report anything a linter would catch (undefined names, unused imports, syntax errors).
 
 ## Output format

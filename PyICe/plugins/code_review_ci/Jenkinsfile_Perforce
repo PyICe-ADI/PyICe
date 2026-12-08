@@ -20,7 +20,9 @@
 
 // Shell snippet that sets REVIEW_DIR to the shared review files in the pip-installed PyICe package.
 def reviewDirLookup() {
-    return '''REVIEW_DIR=$(python -c "import importlib.util as u,os;print(os.path.join(os.path.dirname(u.find_spec('PyICe').origin),'plugins','code_review_ci'))")'''
+    return '''REVIEW_DIR=$(python -c "import importlib.util as u,os;print(os.path.join(os.path.dirname(u.find_spec('PyICe').origin),'plugins','code_review_ci'))")
+[ -f "$REVIEW_DIR/run_review.sh" ] || { echo "The PyICe installed in this image has no plugins/code_review_ci (looked in $REVIEW_DIR). Build the image from a PyICe branch/tag that includes it: set PYICE_SPEC, e.g. git+https://github.com/PyICe-ADI/PyICe@<branch>" >&2; exit 2; }
+'''
 }
 
 def lookupLocalPath(String depotPath) {
@@ -181,7 +183,19 @@ pipeline {
             } else {
               def toCl = getHeadChangelist()
               if (toCl == null) { error('Could not determine the newest synced changelist (p4 changes ...#have returned nothing).') }
-              def fromCl = params.START_CHANGELIST?.trim() ? Integer.parseInt(params.START_CHANGELIST.trim()) : findBaselineCl()
+              def baselineCl = findBaselineCl()
+              def fromCl = baselineCl
+              if (params.START_CHANGELIST?.trim()) {
+                def startCl = Integer.parseInt(params.START_CHANGELIST.trim())
+                if (baselineCl == null || startCl > baselineCl) {
+                  fromCl = startCl
+                  echo "Starting after CL ${startCl} (START_CHANGELIST)."
+                } else {
+                  echo "Ignoring START_CHANGELIST ${startCl}: an earlier build already reviewed through CL ${baselineCl}. Continuing from there."
+                }
+              } else if (baselineCl != null) {
+                echo "Continuing after CL ${baselineCl} (previous completed review)."
+              }
               if (fromCl == null) {
                 echo "No earlier completed review found. Recording CL ${toCl} as the starting point; nothing reviewed this run."
                 currentBuild.description = "Reviewed through CL ${toCl} (starting point recorded; nothing reviewed)"

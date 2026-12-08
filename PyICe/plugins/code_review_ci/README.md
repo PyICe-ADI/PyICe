@@ -67,7 +67,7 @@ Then in Jenkins:
 | `OWNER_EMAIL` | Gets the full report on findings, and a notice if the job itself fails. Blank means only the commit authors are emailed. |
 | `FILES_OVERRIDE` | Manual run: comma-separated workspace paths to review, for example `tests/foo/test.py`. Skips the Perforce lookup, so only the owner is emailed. The file must be in the job's workspace. |
 | `ADDED_ONLY` | On by default: review only newly added files. Off also reviews edited files. |
-| `START_CHANGELIST` | Review changelists *after* this one, instead of continuing from the last completed review. Use it on the first run if you want older changes reviewed, or to re-review a range. |
+| `START_CHANGELIST` | Review changelists *after* this one, instead of continuing from the last completed review. Use it on the first run if you want older changes reviewed. Ignored once a build has already reviewed past that changelist, so a leftover value can't cause repeat reviews (use `FILES_OVERRIDE` to re-review specific files). |
 | `MAX_FILES_PER_RUN` | Default 60. Most files reviewed in one run. Anything beyond that is picked up by the next run, so nothing is dropped. |
 
 ### Which files a scheduled run reviews (Perforce)
