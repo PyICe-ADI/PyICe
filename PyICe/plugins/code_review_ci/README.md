@@ -67,6 +67,27 @@ Then in Jenkins:
 | `OWNER_EMAIL` | Gets the full report on findings, and a notice if the job itself fails. Blank means only the commit authors are emailed. |
 | `FILES_OVERRIDE` | Manual run: comma-separated workspace paths to review, for example `tests/foo/test.py`. Skips the Perforce lookup, so only the owner is emailed. The file must be in the job's workspace. |
 | `ADDED_ONLY` | On by default: review only newly added files. Off also reviews edited files. |
+| `START_CHANGELIST` | Review changelists *after* this one, instead of continuing from the last completed review. Use it on the first run if you want older changes reviewed, or to re-review a range. |
+| `MAX_FILES_PER_RUN` | Default 60. Most files reviewed in one run. Anything beyond that is picked up by the next run, so nothing is dropped. |
+
+### Which files a scheduled run reviews (Perforce)
+
+Each run reviews the files added in the changelists **after the last build that completed a review**,
+up to the newest changelist synced into the workspace. The position is recorded in the build
+description as `Reviewed through CL <n>`.
+
+- If a build fails or the review cannot finish (token problem, network error, Claude returns no
+  verdict), the position is **not** recorded, so the next run covers those changelists again.
+- If more than `MAX_FILES_PER_RUN` files are waiting, the run stops at a changelist boundary and
+  says so in the build description. The next run continues from there. A single changelist is never
+  split, and the first one is always taken, so every run makes progress.
+- The **very first run** only records a starting point (NOT_BUILT, nothing reviewed). Set
+  `START_CHANGELIST` to review older changes.
+- `FILES_OVERRIDE` runs never move the position.
+- Concurrent runs are disabled so two overlapping runs cannot review the same changelists.
+- Files that were added and then deleted before the run are skipped, since they are not in the workspace.
+- It uses the position stored in earlier builds' descriptions, so deleting old builds or editing their
+  descriptions changes where it resumes. If no earlier build has one, it behaves like a first run.
 
 ### Controlling which PyICe version the job uses
 
@@ -103,7 +124,8 @@ Environment variables for `run_review.sh`:
 |----------|---------|---------|
 | `BASE_REF` | last successful build, else `HEAD~1` | Commit to diff against. |
 | `DIFF_FILTER` | `A` | `git diff --diff-filter` letters. `AM` includes modified files. |
-| `MAX_FILES` | `25` | Cap on files per run, to limit cost. |
+| `BATCH_SIZE` | `20` | Files per Claude run. All files are reviewed, in batches, and combined into one `review.txt`. |
+| `MAX_FILES` | `200` | Safety cap per script run (`0` = unlimited). Files beyond it are **not** reviewed and are listed in the output. The Perforce Jenkinsfile limits the list itself and sets this to `0`. |
 | `FILES_LIST` | unset | Text file of paths, one per line. Skips git (for Perforce). |
 | `REVIEW_RULES_FILE` | `pyice_review_rules.md` if present | Project-specific rules file. |
 | `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` | unset | Credentials. If neither is set, an existing `claude` login is used. |
@@ -118,6 +140,7 @@ The review text is saved to `review.txt` in the current directory.
 | Groovy compile error before any stage runs | Syntax error in the Jenkinsfile, such as a missing closing quote. |
 | Checkout stage takes many minutes | The Perforce plugin's "clean workspace" step. Use a lighter populate option or a narrower workspace view. |
 | "No new Python files" and the build is NOT_BUILT | Expected when the change set has no added `.py` files. |
+| Build fails with "...will be reviewed again next run" | The review could not complete. The position was not moved, so nothing is lost. Check the console for the `claude` error. |
 | `REVIEW_DIR` is empty, or `split_review.py` not found | PyICe was not installed into the image (missing `PYICE_SPEC`, or the branch does not contain these files yet). |
 | Image build fails at `npm install` | TLS interception on the build network. It may need the site CA bundle at build time. |
 | Per-author emails are empty but the owner's is not | Claude changed the `### path` section headers, so paths no longer match. |

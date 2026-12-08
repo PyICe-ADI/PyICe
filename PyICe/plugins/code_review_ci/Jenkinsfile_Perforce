@@ -10,6 +10,13 @@
 //
 // Expects job env: P4_PORT, P4_USER, P4_CLIENT, P4_TICKET, and Jenkins credential CLAUDE_CODE_OAUTH_TOKEN.
 // Adjust the cert mount/bundle path, agent label and timeout below for your site.
+//
+// Which files are reviewed: files added (or, with ADDED_ONLY off, changed) in changelists AFTER the last
+// build that completed a review, up to the newest changelist synced into this workspace. The completed
+// position is recorded in the build description ("Reviewed through CL <n>"). A build that fails or cannot
+// finish its review does not record it, so the next run covers those changelists again. At most
+// MAX_FILES_PER_RUN files are reviewed per run; changelists beyond that are left for the next run.
+// The very first run only records a starting point (set START_CHANGELIST to review older changes).
 
 // Shell snippet that sets REVIEW_DIR to the shared review files in the pip-installed PyICe package.
 def reviewDirLookup() {
@@ -28,37 +35,110 @@ def lookupEmail(String username) {
     return email ?: "${username}@analog.com"
 }
 
-// Returns [files: [local paths to review], authorLines: ["email<TAB>local path", ...]].
-// A file is attributed only to the author(s) of the change that matched the filter, so with
-// addedOnly the person who added a file owns its findings, not later editors.
-def getReviewTargets(currentBuild, boolean addedOnly) {
+// "Change 12345 on 2026/12/01 ..." -> 12345, or null if the line is not a change header.
+def parseChangeNumber(String line) {
+    def parts = line.trim().split(' ')
+    if (parts.length >= 2 && parts[0] == 'Change' && parts[1] ==~ /\d+/) { return Integer.parseInt(parts[1]) }
+    return null
+}
+
+// Newest changelist this checkout has synced from the workspace view.
+def getHeadChangelist() {
+    def out = sh(script: 'p4 changes -m1 -s submitted "//$P4CLIENT/...#have"', returnStdout: true).trim()
+    return out ? parseChangeNumber(out.readLines()[0]) : null
+}
+
+// Submitted changelists in the workspace view with fromExclusive < CL <= toInclusive, ascending.
+def getChangesBetween(int fromExclusive, int toInclusive) {
+    if (fromExclusive >= toInclusive) { return [] }
+    def out = sh(script: "p4 changes -s submitted \"//\$P4CLIENT/...@${fromExclusive + 1},${toInclusive}\"", returnStdout: true).trim()
+    def cls = []
+    for (line in (out ? out.readLines() : [])) {
+        def n = parseChangeNumber(line)
+        if (n != null) { cls.add(n) }
+    }
+    cls.sort()
+    return cls
+}
+
+// Returns [user: p4 user, files: [[path: depot path, action: add/edit/...], ...]] for one changelist.
+def describeChange(int cl) {
+    def user = ''
+    def files = []
+    for (line in sh(script: "p4 describe -s ${cl}", returnStdout: true).readLines()) {
+        if (line.startsWith("Change ${cl} by ")) {
+            user = line.split(' ')[3].split('@')[0]
+        } else if (line.startsWith('... //')) {
+            def parts = line.substring(4).split(' ')
+            def pathRev = parts[0]
+            files.add([path: pathRev.substring(0, pathRev.lastIndexOf('#')), action: parts.length > 1 ? parts[1] : ''])
+        }
+    }
+    return [user: user, files: files]
+}
+
+// Changelist recorded by the most recent earlier build that completed a review, or null.
+def findBaselineCl() {
+    def prefix = 'Reviewed through CL '
+    def build = currentBuild.previousBuild
+    int guard = 0
+    while (build != null && guard < 1000) {
+        def desc = build.description
+        if (desc != null && desc.startsWith(prefix)) {
+            return Integer.parseInt(desc.substring(prefix.length()).split(' ')[0])
+        }
+        build = build.previousBuild
+        guard++
+    }
+    return null
+}
+
+// Walks changelists after fromCl (oldest first) collecting .py files, stopping before the changelist that would
+// push the total past maxFiles (a single changelist is never split, and the first is always taken, so a run
+// always makes progress). Returns:
+//   files: local paths to review, authorLines: "email<TAB>local path", reviewedThrough: CL fully covered,
+//   moreAfter: true if later changelists were left for the next run, skippedMissing: paths absent from the workspace.
+def getReviewTargets(int fromCl, int toCl, boolean addedOnly, int maxFiles) {
     def localByDepot = [:]
     def emailByUser = [:]
     def files = []
     def authorLines = []
-    for (changeLogSet in currentBuild.changeSets) {
-        for (entry in changeLogSet.getItems()) {
-            def username = entry.getAuthor().getId()
-            for (file in entry.getAffectedFiles()) {
-                if (!file.getPath().endsWith('.py')) { continue }
-                if (addedOnly) {
-                    // Assumes the P4 plugin exposes the action; if not, fall back to all changed files.
-                    def action = ''
-                    try { action = file.getAction().toString().toLowerCase() } catch (Exception e) { action = 'add' }
-                    if (!(action.contains('add') || action.contains('branch'))) { continue }
-                }
-                def depotPath = file.getPath()
-                if (!localByDepot.containsKey(depotPath)) { localByDepot[depotPath] = lookupLocalPath(depotPath) }
-                def localPath = localByDepot[depotPath]
-                if (!localPath) { continue }
-                if (!emailByUser.containsKey(username)) { emailByUser[username] = lookupEmail(username) }
-                if (!files.contains(localPath)) { files.add(localPath) }
-                def line = "${emailByUser[username]}\t${localPath}".toString()
+    def skippedMissing = []
+    def reviewedThrough = fromCl
+    def moreAfter = false
+    for (cl in getChangesBetween(fromCl, toCl)) {
+        def info = describeChange(cl)
+        def clFiles = []
+        for (f in info.files) {
+            if (!f.path.endsWith('.py')) { continue }
+            def action = f.action.toLowerCase()
+            if (action.contains('delete') || action.contains('purge') || action.contains('archive')) { continue }
+            if (addedOnly && !(action == 'add' || action == 'branch' || action == 'move/add')) { continue }
+            if (!localByDepot.containsKey(f.path)) { localByDepot[f.path] = lookupLocalPath(f.path) }
+            def localPath = localByDepot[f.path]
+            if (!localPath) { continue }
+            // Added and later deleted (or never synced): nothing to read.
+            if (!fileExists(localPath)) { skippedMissing.add(localPath); continue }
+            if (!clFiles.contains(localPath)) { clFiles.add(localPath) }
+        }
+        def newFiles = []
+        for (p in clFiles) { if (!files.contains(p)) { newFiles.add(p) } }
+        if (!files.isEmpty() && files.size() + newFiles.size() > maxFiles) {
+            moreAfter = true
+            break
+        }
+        if (!clFiles.isEmpty()) {
+            if (!emailByUser.containsKey(info.user)) { emailByUser[info.user] = lookupEmail(info.user) }
+            for (p in clFiles) {
+                def line = "${emailByUser[info.user]}\t${p}".toString()
                 if (!authorLines.contains(line)) { authorLines.add(line) }
             }
+            for (p in newFiles) { files.add(p) }
         }
+        reviewedThrough = cl
     }
-    return [files: files, authorLines: authorLines]
+    if (!moreAfter) { reviewedThrough = (toCl > fromCl) ? toCl : fromCl }
+    return [files: files, authorLines: authorLines, reviewedThrough: reviewedThrough, moreAfter: moreAfter, skippedMissing: skippedMissing]
 }
 
 pipeline {
@@ -73,7 +153,9 @@ pipeline {
   }
   parameters {
     string(name: 'OWNER_EMAIL', defaultValue: '', description: 'Job owner. Gets the full report on findings and a notice if the job fails. Commit authors get only their own files. Blank = authors only.')
-    string(name: 'FILES_OVERRIDE', defaultValue: '', description: 'Manual run: comma-separated workspace paths to review. Skips the Perforce change-set lookup, so only the job owner is emailed.')
+    string(name: 'FILES_OVERRIDE', defaultValue: '', description: 'Manual run: comma-separated workspace paths to review. Skips the Perforce change lookup, so only the job owner is emailed. Does not move the "reviewed through" position.')
+    string(name: 'START_CHANGELIST', defaultValue: '', description: 'Review changelists AFTER this one, instead of continuing from the last completed review. Needed on the first run if you want older changes reviewed.')
+    string(name: 'MAX_FILES_PER_RUN', defaultValue: '60', description: 'Most files reviewed in one run. Remaining changelists are picked up by the next run (nothing is dropped).')
     booleanParam(name: 'ADDED_ONLY', defaultValue: true, description: 'Review only newly added files (uncheck to include edited files)')
   }
   environment {
@@ -81,26 +163,46 @@ pipeline {
     REQUESTS_CA_BUNDLE = '/tmp/adi_certs/extracted/pem/tls-ca-bundle.pem'
   }
   options {
-    timeout(time: 30, unit: 'MINUTES')
+    timeout(time: 60, unit: 'MINUTES')
+    disableConcurrentBuilds()   // two overlapping runs would review the same changelists twice
   }
   stages {
     stage('Gather New Python Files') {
       steps {
         withEnv(["P4PORT=${P4_PORT}", "P4USER=${P4_USER}", "P4CLIENT=${P4_CLIENT}", "P4PASSWD=${P4_TICKET}"]) {
           script {
-            def pyFiles
+            def pyFiles = []
             def authorLines = []
+            env.REVIEWED_THROUGH = ''
+            env.MORE_PENDING = 'false'
             if (params.FILES_OVERRIDE?.trim()) {
-              // Manual run: no Perforce lookup, so no per-author emails (owner only).
+              // Manual run: no Perforce lookup, so no per-author emails (owner only) and no baseline change.
               pyFiles = params.FILES_OVERRIDE.split(',').collect { it.trim() }.findAll { it }
             } else {
-              def targets = getReviewTargets(currentBuild, params.ADDED_ONLY)
+              def toCl = getHeadChangelist()
+              if (toCl == null) { error('Could not determine the newest synced changelist (p4 changes ...#have returned nothing).') }
+              def fromCl = params.START_CHANGELIST?.trim() ? Integer.parseInt(params.START_CHANGELIST.trim()) : findBaselineCl()
+              if (fromCl == null) {
+                echo "No earlier completed review found. Recording CL ${toCl} as the starting point; nothing reviewed this run."
+                currentBuild.description = "Reviewed through CL ${toCl} (starting point recorded; nothing reviewed)"
+                currentBuild.result = 'NOT_BUILT'
+                env.HAS_PY_FILES = 'false'
+                return
+              }
+              def maxFiles = params.MAX_FILES_PER_RUN?.trim() ? Integer.parseInt(params.MAX_FILES_PER_RUN.trim()) : 60
+              def targets = getReviewTargets(fromCl, toCl, params.ADDED_ONLY, maxFiles)
               pyFiles = targets.files
               authorLines = targets.authorLines
+              env.REVIEWED_THROUGH = targets.reviewedThrough.toString()
+              env.MORE_PENDING = targets.moreAfter.toString()
+              echo "Reviewing changelists after ${fromCl} through ${targets.reviewedThrough} (workspace is at ${toCl})."
+              if (targets.moreAfter) { echo "More changelists remain after CL ${targets.reviewedThrough}; the next run will continue from there." }
+              if (targets.skippedMissing) { echo "Skipped (not present in the workspace):\n${targets.skippedMissing.join('\n')}" }
             }
             writeFile file: 'author_files.tsv', text: authorLines.join('\n')
             if (pyFiles.isEmpty()) {
-              echo 'No new Python files since last successful build.'
+              echo 'No new Python files in that range.'
+              if (env.REVIEWED_THROUGH) { currentBuild.description = "Reviewed through CL ${env.REVIEWED_THROUGH}" }
               currentBuild.result = 'NOT_BUILT'
               env.HAS_PY_FILES = 'false'
             } else {
@@ -116,13 +218,17 @@ pipeline {
       when { expression { return env.HAS_PY_FILES == 'true' } }
       steps {
         script {
-          // Exit 1 = likely bugs found -> UNSTABLE (and email authors). Exit 2 = setup problem -> fail.
+          // Exit 1 = review done, likely bugs found -> UNSTABLE (and email authors).
+          // Exit 2 = setup problem or review could not finish -> fail, and do NOT advance the baseline.
           // Shared review files live in the pip-installed PyICe package (found without importing it).
           def rc = sh(returnStatus: true, script: reviewDirLookup() + '''
-            FILES_LIST=review_files.txt bash "$REVIEW_DIR/run_review.sh"
+            FILES_LIST=review_files.txt MAX_FILES=0 bash "$REVIEW_DIR/run_review.sh"
           ''')
+          if ((rc == 0 || rc == 1) && env.REVIEWED_THROUGH) {
+            currentBuild.description = "Reviewed through CL ${env.REVIEWED_THROUGH}" + (env.MORE_PENDING == 'true' ? ' (more pending; next run continues)' : '')
+          }
           if (rc == 1) { unstable('Claude found likely functional errors; see review.txt') }
-          else if (rc != 0) { error("run_review.sh failed with exit code ${rc}") }
+          else if (rc != 0) { error("run_review.sh failed with exit code ${rc}; these changelists will be reviewed again next run") }
         }
       }
     }
@@ -167,7 +273,7 @@ pipeline {
           emailext (
             to: params.OWNER_EMAIL,
             subject: '[Claude Code Review] Job failed',
-            body: 'The review job itself failed (not a code finding). See $BUILD_URL'
+            body: 'The review job itself failed (not a code finding). Nothing was marked as reviewed, so the next run will cover the same changes. See $BUILD_URL'
           )
         }
       }
