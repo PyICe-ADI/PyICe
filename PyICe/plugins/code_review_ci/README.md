@@ -22,6 +22,7 @@ the findings for the files they added. Expect occasional false positives.
 | `Jenkinsfile_Perforce` | Pipeline template for Perforce projects. Copy this into your project. |
 | `Jenkinsfile` | Pipeline for git projects (such as the PyICe repo itself). |
 | `review_rules.example.md` | Example of project-specific extra rules. |
+| `pyice_internal_rules.md` | Rules that apply only when reviewing the PyICe repository itself (not used by default). |
 
 ## How it works
 
@@ -152,4 +153,11 @@ The review text is saved to `review.txt` in the current directory.
   on it, such as missing test limits.
 - Only the Read, Grep and Glob tools are allowed. Do not widen that casually: the files under review
   are untrusted input.
+- **Secrets can still be read.** `Read` can open `/proc/self/environ`, which holds the token, and
+  findings are emailed. `run_review.sh` replaces the exact values of `CLAUDE_CODE_OAUTH_TOKEN`,
+  `ANTHROPIC_API_KEY` and `P4PASSWD` with `[REDACTED]` in the console output and in `review.txt` (so
+  also in the per-author reports). Encoded, split or otherwise altered copies are not caught. Use a
+  token that is dedicated to this job, so it can be revoked without affecting anyone else.
+- File names and Perforce user names are treated as data: they reach the shell only through
+  environment variables, and reach Claude only through a list file, never in prompt text.
 - Each run costs tokens, and runs count against the token owner's usage limits.

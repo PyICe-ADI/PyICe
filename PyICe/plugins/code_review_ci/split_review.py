@@ -14,7 +14,10 @@ import sys
 
 
 def _norm(path):
-    return path.strip().replace('\\', '/').strip('`').lstrip('./')
+    path = path.strip().replace('\\', '/').strip('`')
+    while path.startswith('./'):   # a real prefix strip: lstrip('./') would also eat the dots of '.hidden/' or '../'
+        path = path[2:]
+    return path
 
 
 def paths_match(a, b):

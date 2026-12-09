@@ -25,16 +25,42 @@ def reviewDirLookup() {
 '''
 }
 
+// Depot paths and user names come from changelists, so committers control them. They are never
+// interpolated into shell text; they reach the shell only as environment variable values.
+// depotPath keeps Perforce's own %-escapes (%40 = @, %23 = #, %2A = *, %25 = %), which p4 decodes
+// itself when they appear in a file argument.
 def lookupLocalPath(String depotPath) {
-    def whereOutput = sh(script: "p4 -ztag where '${depotPath}'", returnStdout: true).trim()
+    def whereOutput = ''
+    withEnv(["REVIEW_DEPOT_PATH=${depotPath}"]) {
+        whereOutput = sh(script: 'p4 -ztag where "$REVIEW_DEPOT_PATH"', returnStdout: true).trim()
+    }
     return whereOutput.readLines().find { it.startsWith('... path ') }?.replace('... path ', '')
 }
 
+// P4 user names are limited to a safe character set before use; anything else returns null (no author email).
+@NonCPS
+boolean isSafeUsername(String username) {
+    return username ==~ /[\w.\-]+/
+}
+
 def lookupEmail(String username) {
-    def userSpec = sh(script: "p4 user -o '${username}'", returnStdout: true).trim()
+    if (!isSafeUsername(username)) { return null }
+    def userSpec = ''
+    withEnv(["REVIEW_P4_USER=${username}"]) {
+        userSpec = sh(script: 'p4 user -o "$REVIEW_P4_USER"', returnStdout: true).trim()
+    }
     def emailLine = userSpec.readLines().find { it.startsWith('Email:') }
     def email = emailLine?.replaceFirst(/^Email:\s+/, '')
     return email ?: "${username}@analog.com"
+}
+
+// "... //depot/a b/x.py#3 add" -> [path: '//depot/a b/x.py', action: 'add']; null if not a file line.
+// Anchored on the trailing "#<rev> <action>" so paths containing spaces are kept whole.
+@NonCPS
+def parseDescribeFileLine(String line) {
+    def m = (line =~ /^\.\.\. (\/\/.+)#(\d+) (\S+)$/)
+    if (!m.matches()) { return null }
+    return [path: m.group(1), action: m.group(3)]
 }
 
 // "Change 12345 on 2026/12/01 ..." -> 12345, or null if the line is not a change header.
@@ -71,9 +97,12 @@ def describeChange(int cl) {
         if (line.startsWith("Change ${cl} by ")) {
             user = line.split(' ')[3].split('@')[0]
         } else if (line.startsWith('... //')) {
-            def parts = line.substring(4).split(' ')
-            def pathRev = parts[0]
-            files.add([path: pathRev.substring(0, pathRev.lastIndexOf('#')), action: parts.length > 1 ? parts[1] : ''])
+            def parsed = parseDescribeFileLine(line)
+            if (parsed != null) {
+                files.add(parsed)
+            } else {
+                echo "WARNING: could not parse changelist file line, so it is not reviewed: ${line}"
+            }
         }
     }
     return [user: user, files: files]
@@ -131,9 +160,13 @@ def getReviewTargets(int fromCl, int toCl, boolean addedOnly, int maxFiles) {
         }
         if (!clFiles.isEmpty()) {
             if (!emailByUser.containsKey(info.user)) { emailByUser[info.user] = lookupEmail(info.user) }
-            for (p in clFiles) {
-                def line = "${emailByUser[info.user]}\t${p}".toString()
-                if (!authorLines.contains(line)) { authorLines.add(line) }
+            if (emailByUser[info.user] == null) {
+                echo "WARNING: unusual user name '${info.user}' in CL ${cl}; its files are reviewed but only the owner is emailed."
+            } else {
+                for (p in clFiles) {
+                    def line = "${emailByUser[info.user]}\t${p}".toString()
+                    if (!authorLines.contains(line)) { authorLines.add(line) }
+                }
             }
             for (p in newFiles) { files.add(p) }
         }
@@ -263,31 +296,40 @@ pipeline {
             attachmentsPattern: 'review.txt'
           )
         }
-        sh reviewDirLookup() + '''
-          python "$REVIEW_DIR/split_review.py" review.txt author_files.tsv review_by_author
-        '''
-        def index = readFile('review_by_author/index.tsv').trim()
-        for (line in (index ? index.readLines() : [])) {
-          def parts = line.split('\t')
-          def email = parts[0]
-          def reportFile = parts[1]
-          if (owner && email.equalsIgnoreCase(owner)) { continue }   // already has the full report
-          emailext (
-            to: email,
-            subject: '[Claude Code Review] Possible functional errors in files you added',
-            mimeType: 'text/plain',
-            body: 'Claude flagged possible functional errors in files you added. This is an automated review and may contain false positives.\n\nBuild: $BUILD_URL\n\n${FILE, path="review_by_author/' + reportFile + '"}'
-          )
+        // Author emails are best effort: a problem here must not turn a finished review (UNSTABLE) into a
+        // FAILURE after the owner has already been emailed and the baseline recorded.
+        try {
+          sh reviewDirLookup() + '''
+            python "$REVIEW_DIR/split_review.py" review.txt author_files.tsv review_by_author
+          '''
+          def index = readFile('review_by_author/index.tsv').trim()
+          for (line in (index ? index.readLines() : [])) {
+            def parts = line.split('\t')
+            def email = parts[0]
+            def reportFile = parts[1]
+            if (owner && email.equalsIgnoreCase(owner)) { continue }   // already has the full report
+            emailext (
+              to: email,
+              subject: '[Claude Code Review] Possible functional errors in files you added',
+              mimeType: 'text/plain',
+              body: 'Claude flagged possible functional errors in files you added. This is an automated review and may contain false positives.\n\nBuild: $BUILD_URL\n\n${FILE, path="review_by_author/' + reportFile + '"}'
+            )
+          }
+        } catch (err) {
+          echo "WARNING: could not email commit authors (${err.message}). The review itself completed; see review.txt."
         }
       }
     }
     failure {
       script {
         if (params.OWNER_EMAIL) {
+          def recorded = currentBuild.description?.startsWith('Reviewed through CL')
           emailext (
             to: params.OWNER_EMAIL,
             subject: '[Claude Code Review] Job failed',
-            body: 'The review job itself failed (not a code finding). Nothing was marked as reviewed, so the next run will cover the same changes. See $BUILD_URL'
+            body: 'The review job itself failed (not a code finding). ' + (recorded
+              ? 'The review had completed and was recorded, so the next run continues after it; the failure came afterwards. '
+              : 'Nothing was marked as reviewed, so the next run will cover the same changes. ') + 'See $BUILD_URL'
           )
         }
       }
