@@ -192,3 +192,16 @@ The review text is saved to `review.txt` in the current directory, the files act
 self-test, secret scrubbing), and it fails if the `--allowedTools` list ever differs from
 `Read,Grep,Glob`. The shell tests run on Linux and macOS; on Windows set `PYICE_TEST_REVIEW_SH=1`
 to run them with Git Bash. If `shellcheck` is installed it is run on `run_review.sh` too.
+
+### Golden fixtures (needs a real token)
+
+`Tests/code_review_ci/fixtures/` holds files with known planted bugs plus a clean control, and
+`Tests/code_review_ci/run_golden.py` runs the real review over them and checks that each bug is
+reported near the planted line, the clean file is not flagged, and the exit code and `VERDICT` are
+right (it retries once, since model output varies). The `Code review golden fixtures` GitHub workflow
+runs it for pull requests that touch this folder. The workflow, fixtures and checker are taken from the
+base branch while the PR's code is the code under test, so a PR cannot weaken the skill and its own
+test together. It only runs the PR's code for branches in this repository; fork PRs are refused and a
+maintainer runs the workflow manually (`workflow_dispatch`) after reviewing the change. The token
+lives in the `code-review-fixtures` environment, which should require reviewer approval. Do not "fix"
+the `bug_*` fixtures.
