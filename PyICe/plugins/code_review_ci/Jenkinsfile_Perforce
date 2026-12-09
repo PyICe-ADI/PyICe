@@ -271,6 +271,8 @@ pipeline {
           def rc = sh(returnStatus: true, script: reviewDirLookup() + '''
             FILES_LIST=review_files.txt MAX_FILES=0 bash "$REVIEW_DIR/run_review.sh"
           ''')
+          env.SELFTEST_FAILED = fileExists('selftest_failed.txt') ? 'true' : 'false'
+          if (rc == 0 || rc == 1) { env.REVIEW_COMPLETED = 'true' }
           if ((rc == 0 || rc == 1) && env.REVIEWED_THROUGH) {
             currentBuild.description = "Reviewed through CL ${env.REVIEWED_THROUGH}" + (env.MORE_PENDING == 'true' ? ' (more pending; next run continues)' : '')
           }
@@ -281,7 +283,24 @@ pipeline {
     }
   }
   post {
-    always { archiveArtifacts artifacts: 'review.txt, review_files.txt, author_files.tsv, review_by_author/*', allowEmptyArchive: true }
+    always {
+      script {
+        // Per-file results for Jenkins (counts, per-file pass/fail, trend) plus the per-author reports used by
+        // the emails below. Only for a review that ran to completion: a partial review.txt would show false passes.
+        if (env.REVIEW_COMPLETED == 'true') {
+          try {
+            sh reviewDirLookup() + '''
+              python "$REVIEW_DIR/split_review.py" review.txt author_files.tsv review_by_author --junit review_junit.xml --files reviewed_files.txt
+            '''
+            // The build is already marked UNSTABLE by unstable() when there are findings; don't let junit double-report.
+            junit allowEmptyResults: true, skipMarkingBuildUnstable: true, testResults: 'review_junit.xml'
+          } catch (err) {
+            echo "WARNING: could not produce the JUnit/per-author reports (${err.message}). The review itself is in review.txt."
+          }
+        }
+      }
+      archiveArtifacts artifacts: 'review.txt, review_files.txt, reviewed_files.txt, review_junit.xml, author_files.tsv, review_by_author/*, selftest_failed.txt', allowEmptyArchive: true
+    }
     // Only email on negative findings. The owner gets the full review; each commit author gets only
     // the findings for the files they added.
     unstable {
@@ -299,9 +318,7 @@ pipeline {
         // Author emails are best effort: a problem here must not turn a finished review (UNSTABLE) into a
         // FAILURE after the owner has already been emailed and the baseline recorded.
         try {
-          sh reviewDirLookup() + '''
-            python "$REVIEW_DIR/split_review.py" review.txt author_files.tsv review_by_author
-          '''
+          // review_by_author/ was written by the post "always" step above.
           def index = readFile('review_by_author/index.tsv').trim()
           for (line in (index ? index.readLines() : [])) {
             def parts = line.split('\t')
@@ -322,7 +339,15 @@ pipeline {
     }
     failure {
       script {
-        if (params.OWNER_EMAIL) {
+        if (params.OWNER_EMAIL && env.SELFTEST_FAILED == 'true') {
+          emailext (
+            to: params.OWNER_EMAIL,
+            subject: '[Claude Code Review] SELF-TEST FAILED - reviews are not trustworthy',
+            body: 'The review job ran its self-test (a file with a blatant planted bug) and Claude did not report the bug. ' +
+                  'Possible causes: a Claude CLI update, a broken or changed skill, an invalid or expired token, or a network/CA problem. ' +
+                  'No files were reviewed and nothing was marked as reviewed, so the next run will cover the same changes once this is fixed. See $BUILD_URL'
+          )
+        } else if (params.OWNER_EMAIL) {
           def recorded = currentBuild.description?.startsWith('Reviewed through CL')
           emailext (
             to: params.OWNER_EMAIL,

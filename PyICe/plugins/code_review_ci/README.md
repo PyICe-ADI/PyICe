@@ -17,7 +17,8 @@ the findings for the files they added. Expect occasional false positives.
 |------|---------|
 | `SKILL.md` | The Claude "skill": the review instructions and output format. Project-agnostic. |
 | `run_review.sh` | Picks the files, runs `claude -p`, writes `review.txt`, sets the exit code. |
-| `split_review.py` | Splits `review.txt` into one report per commit author (Perforce job). |
+| `split_review.py` | Splits `review.txt` into one report per commit author, and writes a JUnit XML report (`--junit`). |
+| `selftest/selftest_fixture.py` | A file with one blatant planted bug. The job reviews it first as a self-test. Do not fix it. |
 | `Dockerfile` | Image with Python, Node, the Claude Code CLI and the `p4` client. Optionally pip-installs PyICe. |
 | `Jenkinsfile_Perforce` | Pipeline template for Perforce projects. Copy this into your project. |
 | `Jenkinsfile` | Pipeline for git projects (such as the PyICe repo itself). |
@@ -32,9 +33,22 @@ the findings for the files they added. Expect occasional false positives.
    `claude -p "/python-functional-review <files>"`. Claude may only use **Read, Grep and Glob**, so
    it never executes the code under review.
 3. Claude writes a findings list ending in `VERDICT: PASS` or `VERDICT: FAIL`.
-   Exit codes: `0` pass or nothing to review, `1` likely bugs found, `2` setup error.
+   Exit codes: `0` pass or nothing to review, `1` likely bugs found, `2` setup error, failed
+   self-test, or a review that could not finish.
 4. On exit `1` the build goes UNSTABLE. The job owner gets the full report, and each commit author
    gets only the findings for the files they added.
+5. Jenkins also gets a JUnit report (`review_junit.xml`): one test case per reviewed file, failed
+   if it has findings. The build page then shows counts, per-file results and a trend.
+
+### Self-test
+
+Before the real files, `run_review.sh` has Claude review `selftest/selftest_fixture.py`, which
+contains one blatant bug (a `return` inside a loop). If the bug is not reported (retried once), the
+run stops with exit `2`, nothing is recorded as reviewed, and the job owner gets a distinct
+"SELF-TEST FAILED" email. This catches a silently weakened review (a Claude CLI update, a broken
+skill, a bad token, a CA problem) that would otherwise report PASS on every run. It costs one
+small extra `claude` call per run; set `SELFTEST=0` to skip it. It is a detective check: it does
+not protect against malicious code in the installed package.
 
 ## Setting up a Perforce project
 
@@ -111,6 +125,11 @@ belongs in the linters.
 `git diff`, installs the skill from the repo, and marks the build UNSTABLE on findings. It does not
 send per-author emails. It uses the same `CLAUDE_CODE_OAUTH_TOKEN` credential.
 
+Like the Perforce version, it records the reviewed commit in the build description
+(`Reviewed through commit <sha>`) and continues from there, rather than relying on
+`GIT_PREVIOUS_SUCCESSFUL_COMMIT` (whose behaviour for UNSTABLE builds depends on the Git plugin).
+A build that fails or cannot finish its review does not record it. `BASE_REF` overrides it.
+
 ## Running it locally
 
 From the repo root, in a git checkout, with the `claude` CLI installed and signed in:
@@ -128,10 +147,12 @@ Environment variables for `run_review.sh`:
 | `BATCH_SIZE` | `20` | Files per Claude run. All files are reviewed, in batches, and combined into one `review.txt`. |
 | `MAX_FILES` | `200` | Safety cap per script run (`0` = unlimited). Files beyond it are **not** reviewed and are listed in the output. The Perforce Jenkinsfile limits the list itself and sets this to `0`. |
 | `FILES_LIST` | unset | Text file of paths, one per line. Skips git (for Perforce). |
+| `SELFTEST` | `1` | Review the planted-bug fixture first and abort (exit 2) if it is not reported. `0` skips it. |
 | `REVIEW_RULES_FILE` | `pyice_review_rules.md` if present | Project-specific rules file. |
 | `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` | unset | Credentials. If neither is set, an existing `claude` login is used. |
 
-The review text is saved to `review.txt` in the current directory.
+The review text is saved to `review.txt` in the current directory, the files actually reviewed to
+`reviewed_files.txt`, and (only if the self-test fails) `selftest_failed.txt`.
 
 ## Troubleshooting
 
@@ -145,6 +166,7 @@ The review text is saved to `review.txt` in the current directory.
 | `REVIEW_DIR` is empty, or `split_review.py` not found | PyICe was not installed into the image (missing `PYICE_SPEC`, or the branch does not contain these files yet). |
 | Image build fails at `npm install` | TLS interception on the build network. It may need the site CA bundle at build time. |
 | Per-author emails are empty but the owner's is not | Claude changed the `### path` section headers, so paths no longer match. |
+| "SELF-TEST FAILED" | Claude did not report the planted bug. Check the token, the CLI version in the image, the CA bundle and the console output of the self-test. Nothing was marked as reviewed. |
 
 ## Known limits
 
@@ -161,3 +183,12 @@ The review text is saved to `review.txt` in the current directory.
 - File names and Perforce user names are treated as data: they reach the shell only through
   environment variables, and reach Claude only through a list file, never in prompt text.
 - Each run costs tokens, and runs count against the token owner's usage limits.
+
+## Tests
+
+`Tests/test_code_review_ci.py` runs in the normal pytest job with no network and no model. It covers
+`split_review.py` (parsing, author matching, JUnit output) and `run_review.sh` driven by a stub
+`claude` (batching, combined verdict, missing verdict, non-zero exit, `MAX_FILES`, `FILES_LIST`,
+self-test, secret scrubbing), and it fails if the `--allowedTools` list ever differs from
+`Read,Grep,Glob`. The shell tests run on Linux and macOS; on Windows set `PYICE_TEST_REVIEW_SH=1`
+to run them with Git Bash. If `shellcheck` is installed it is run on `run_review.sh` too.

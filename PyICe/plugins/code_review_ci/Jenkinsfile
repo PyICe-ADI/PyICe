@@ -1,3 +1,22 @@
+// The reviewed commit is recorded in the build description ("Reviewed through commit <sha>"), as the Perforce
+// variant does, instead of relying on GIT_PREVIOUS_SUCCESSFUL_COMMIT (which depends on how the Git plugin treats
+// UNSTABLE builds, and findings deliberately end a build UNSTABLE).
+def findBaselineCommit() {
+    def prefix = 'Reviewed through commit '
+    def build = currentBuild.previousBuild
+    int guard = 0
+    while (build != null && guard < 1000) {
+        def desc = build.description
+        if (desc != null && desc.startsWith(prefix)) {
+            def sha = desc.substring(prefix.length()).trim().split(' ')[0]
+            if (sha ==~ /[0-9a-f]{7,64}/) { return sha }
+        }
+        build = build.previousBuild
+        guard++
+    }
+    return null
+}
+
 pipeline {
     agent {
         dockerfile {
@@ -9,7 +28,7 @@ pipeline {
     }
     options { timeout(time: 20, unit: 'MINUTES') }
     parameters {
-        string(name: 'BASE_REF', defaultValue: '', description: 'Diff against this commit. Blank = last successful build, else HEAD~1')
+        string(name: 'BASE_REF', defaultValue: '', description: 'Diff against this commit. Blank = the commit the last completed review went through (see build descriptions), else HEAD~1')
         string(name: 'DIFF_FILTER', defaultValue: 'A', description: 'git diff-filter letters: A=added, M=modified')
     }
     environment {
@@ -28,11 +47,18 @@ pipeline {
             steps {
                 script {
                     def env_ = []
+                    def baseline = findBaselineCommit()
                     if (params.BASE_REF) { env_ << "BASE_REF=${params.BASE_REF}" }
+                    else if (baseline) { echo "Continuing after commit ${baseline} (previous completed review)."; env_ << "BASE_REF=${baseline}" }
                     env_ << "DIFF_FILTER=${params.DIFF_FILTER}"
                     withEnv(env_) {
                         // Exit 1 (bugs found) marks UNSTABLE rather than failing hard; exit 2 (setup) fails.
                         def rc = sh(returnStatus: true, script: 'bash PyICe/plugins/code_review_ci/run_review.sh')
+                        if (rc == 0 || rc == 1) {
+                            env.REVIEW_COMPLETED = 'true'
+                            // A run with an explicit BASE_REF is a manual re-review; it still moves the baseline to HEAD.
+                            currentBuild.description = 'Reviewed through commit ' + sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                        }
                         if (rc == 1) { unstable('Claude found likely functional errors; see review.txt') }
                         else if (rc != 0) { error("run_review.sh failed with exit code ${rc}") }
                     }
@@ -41,6 +67,20 @@ pipeline {
         }
     }
     post {
-        always { archiveArtifacts artifacts: 'review.txt', allowEmptyArchive: true }
+        always {
+            script {
+                // Per-file results in Jenkins (counts, per-file pass/fail, trend). Only for a review that ran to completion.
+                if (env.REVIEW_COMPLETED == 'true') {
+                    try {
+                        sh 'python PyICe/plugins/code_review_ci/split_review.py review.txt author_files.tsv review_by_author --junit review_junit.xml --files reviewed_files.txt'
+                        // unstable() above already marks the build; don't let junit double-report.
+                        junit allowEmptyResults: true, skipMarkingBuildUnstable: true, testResults: 'review_junit.xml'
+                    } catch (err) {
+                        echo "WARNING: could not produce the JUnit report (${err.message}). The review itself is in review.txt."
+                    }
+                }
+            }
+            archiveArtifacts artifacts: 'review.txt, reviewed_files.txt, review_junit.xml, selftest_failed.txt', allowEmptyArchive: true
+        }
     }
 }
