@@ -1,0 +1,12 @@
+{
+  "_comment": "Golden expectations for the review job. 'line' is the planted bug; a finding within 'tolerance' lines of it counts. Fixtures are intentionally blatant. Do not 'fix' the bug_* files.",
+  "tolerance": 3,
+  "bugs": {
+    "bug_return_in_loop.py": {"line": 10},
+    "bug_dedented_accumulator.py": {"line": 10},
+    "bug_pie_misspelled_hook.py": {"line": 14},
+    "bug_pie_log_outside_loop.py": {"line": 12},
+    "bug_pie_read_function_called.py": {"line": 10}
+  },
+  "clean": ["clean_control.py"]
+}

@@ -1,0 +1,112 @@
+# Golden-fixture regression test for the Claude functional-review job (PyICe/plugins/code_review_ci).
+#
+# Runs the real review (needs a Claude token) over files with known planted bugs plus a clean control, and
+# fails if a bug is not reported near the right line, the clean file is flagged, or the exit code / VERDICT is
+# wrong. See Tests/code_review_ci/run_golden.py.
+#
+# Trust model (read before editing):
+#  * Triggered by pull_request_target, so THIS workflow definition, the fixtures and the checker are taken
+#    from the BASE branch (the default branch). A PR cannot weaken the skill and edit the test in the same PR
+#    to get a pass: its changes to Tests/code_review_ci/** and to this file are not used for its own check.
+#  * The PR's code under test (run_review.sh, SKILL.md, split_review.py) is checked out into pr/ and run,
+#    which means it executes with the Claude token available. So this only runs for PRs from branches in THIS
+#    repository (people who can already push); fork PRs are refused by the 'fork-guard' job, and a maintainer
+#    must run the check by hand (workflow_dispatch) against a ref they have reviewed.
+#  * Put CLAUDE_CODE_OAUTH_TOKEN in the 'code-review-fixtures' environment and require reviewer approval there,
+#    so a run waits for a maintainer. Use a token dedicated to this job.
+#  * Never check out and run PR code in a pull_request_target job that has other secrets or write permissions.
+#
+# Repository settings still to do by an admin: make 'Code review golden fixtures' a required status check on
+# main, and require code-owner review for PyICe/plugins/code_review_ci/**, Tests/code_review_ci/** and this file.
+# The first run only works once this workflow and the fixtures exist on the default branch.
+
+name: Code review golden fixtures
+
+on:
+  pull_request_target:
+    paths:
+      - 'PyICe/plugins/code_review_ci/**'
+      - 'Tests/code_review_ci/**'
+      - '.github/workflows/code-review-fixtures.yml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Ref (branch, tag or SHA) of the code under test. Review it before running: it runs with the token.'
+        required: true
+        default: 'main'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-review-fixtures-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  fork-guard:
+    name: Fork PR guard
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refuse to run fork code with the token
+        run: |
+          echo "::error::This PR changes the code review job and comes from a fork. Its code is not run with the Claude token automatically."
+          echo "A maintainer should review the change, then run 'Code review golden fixtures' with workflow_dispatch against it."
+          exit 1
+
+  golden:
+    name: Code review golden fixtures
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: code-review-fixtures
+    env:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+    steps:
+      - name: Trusted side (default branch) - fixtures and checker
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: base
+          persist-credentials: false
+
+      - name: Code under test (pull request head, or the dispatched ref)
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || inputs.ref }}
+          path: pr
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Check the token is configured
+        run: |
+          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            echo "::error::Secret CLAUDE_CODE_OAUTH_TOKEN is not set for the 'code-review-fixtures' environment."
+            exit 1
+          fi
+
+      - name: Run golden fixtures (fixtures and checker from base, code from pr)
+        run: |
+          python base/Tests/code_review_ci/run_golden.py \
+            --code pr/PyICE/plugins/code_review_ci \
+            --fixtures base/Tests/code_review_ci/fixtures \
+            --attempts 2 \
+            --log "$GITHUB_WORKSPACE/golden_review.log"
+
+      - name: Upload review output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-review-log
+          path: golden_review.log
+          if-no-files-found: ignore
