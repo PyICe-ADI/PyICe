@@ -42,6 +42,9 @@ collect_ignore = [
     "test_vector.py",
 ]
 
+# Intentionally buggy files that the code review CI job is expected to flag; never import or collect them.
+collect_ignore_glob = ["code_review_ci/fixtures/*"]
+
 
 @pytest.fixture(autouse=True)
 def reset_interface_factory_singleton():
