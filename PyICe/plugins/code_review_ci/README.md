@@ -34,7 +34,8 @@ the findings for the files they added. Expect occasional false positives.
    it never executes the code under review.
 3. Claude writes a findings list ending in `VERDICT: PASS` or `VERDICT: FAIL`.
    Exit codes: `0` pass or nothing to review, `1` likely bugs found, `2` setup error, failed
-   self-test, or a review that could not finish.
+   self-test, or a review that could not finish, `3` reviewed with no findings but the `MAX_FILES`
+   cap left files unreviewed (the git Jenkinsfile marks that UNSTABLE).
 4. On exit `1` the build goes UNSTABLE. The job owner gets the full report, and each commit author
    gets only the findings for the files they added.
 5. Jenkins also gets a JUnit report (`review_junit.xml`): one test case per reviewed file, failed
@@ -145,7 +146,7 @@ Environment variables for `run_review.sh`:
 | `BASE_REF` | last successful build, else `HEAD~1` | Commit to diff against. |
 | `DIFF_FILTER` | `A` | `git diff --diff-filter` letters. `AM` includes modified files. |
 | `BATCH_SIZE` | `20` | Files per Claude run. All files are reviewed, in batches, and combined into one `review.txt`. |
-| `MAX_FILES` | `200` | Safety cap per script run (`0` = unlimited). Files beyond it are **not** reviewed and are listed in the output. The Perforce Jenkinsfile limits the list itself and sets this to `0`. |
+| `MAX_FILES` | `200` | Safety cap per script run (`0` = unlimited). Files beyond it are **not** reviewed: they are listed under `### Not reviewed (MAX_FILES=N cap)` in `review.txt` (never under Clean, never emailed to authors as findings, shown as *skipped* in the JUnit report) and the run exits `3` (or `1` if there were also findings). The git variant does **not** carry skipped files over to the next run: raise `MAX_FILES`, or run with `BASE_REF`/`DIFF_FILTER` set to cover them. The Perforce Jenkinsfile limits the list itself, carries the rest over, and sets this to `0`. |
 | `FILES_LIST` | unset | Text file of paths, one per line. Skips git (for Perforce). |
 | `SELFTEST` | `1` | Review the planted-bug fixture first and abort (exit 2) if it is not reported. `0` skips it. |
 | `REVIEW_RULES_FILE` | `pyice_review_rules.md` if present | Project-specific rules file. |
@@ -176,9 +177,12 @@ The review text is saved to `review.txt` in the current directory, the files act
 - Only the Read, Grep and Glob tools are allowed. Do not widen that casually: the files under review
   are untrusted input.
 - **Secrets can still be read.** `Read` can open `/proc/self/environ`, which holds the token, and
-  findings are emailed. `run_review.sh` replaces the exact values of `CLAUDE_CODE_OAUTH_TOKEN`,
-  `ANTHROPIC_API_KEY` and `P4PASSWD` with `[REDACTED]` in the console output and in `review.txt` (so
-  also in the per-author reports). Encoded, split or otherwise altered copies are not caught. Use a
+  findings are emailed. Two defences: `claude` is started with every environment variable whose
+  name matches `TOKEN|TICKET|PASSWORD|PASSWD|SECRET|KEY` removed (except its own
+  `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`), so the P4 ticket and password are never in its
+  environment; and `run_review.sh` replaces the exact value (8+ characters) of every such variable
+  with `[REDACTED]` in the console output and in `review.txt` (so also in the per-author reports).
+  Encoded, split or otherwise altered copies are not caught. Use a
   token that is dedicated to this job, so it can be revoked without affecting anyone else.
 - File names and Perforce user names are treated as data: they reach the shell only through
   environment variables, and reach Claude only through a list file, never in prompt text.

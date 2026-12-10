@@ -20,5 +20,5 @@ RUN wget -q https://cdist2.perforce.com/perforce/r24.2/bin.linux26x86_64/p4 -O /
 ARG PYICE_SPEC=""
 RUN if [ -n "$PYICE_SPEC" ]; then python -m pip install "$PYICE_SPEC" pip_system_certs; fi
 
-# At run time Jenkins mounts the workspace and the ADI certs (see Jenkinsfile_Perforce args).
-ENV NODE_EXTRA_CA_CERTS=/tmp/adi_certs/extracted/pem/tls-ca-bundle.pem
+# At run time Jenkins mounts the workspace and the ADI certs and sets NODE_EXTRA_CA_CERTS next to that
+# mount (see Jenkinsfile_Perforce args); it is deliberately not baked in here.

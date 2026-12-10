@@ -183,7 +183,7 @@ pipeline {
       dir 'Jenkins'
       label 'docker'
       additionalBuildArgs '--no-cache --build-arg PYICE_SPEC=git+https://github.com/PyICe-ADI/PyICe'
-      args '-e HOME=/tmp -v /etc/pki/ca-trust:/tmp/adi_certs/'
+      args '-e HOME=/tmp -e NODE_EXTRA_CA_CERTS=/tmp/adi_certs/extracted/pem/tls-ca-bundle.pem -v /etc/pki/ca-trust:/tmp/adi_certs/'
     }
   }
   parameters {

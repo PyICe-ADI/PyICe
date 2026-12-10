@@ -6,8 +6,12 @@ AUTHOR_FILES_TSV has one ``email<TAB>path`` line per file an author added. For e
 at least one finding in a file they added, writes ``OUT_DIR/<n>.txt`` containing only those sections,
 plus ``OUT_DIR/index.tsv`` with ``email<TAB>filename`` lines. Authors with no findings get no entry.
 
-Sections in the review start with ``### <path>``. The ``### Clean`` section and the final
-``VERDICT:`` line are not included in per-author reports.
+Sections in the review start with ``### <path>``. The ``### Clean`` and ``### Not reviewed (...)`` sections
+and the final ``VERDICT:`` line are not findings and are not included in per-author reports.
+
+A section is routed to the author whose file path equals the header; only when no path is equal does a
+suffix match (relative vs absolute path) count, and then only if it is unambiguous. An ambiguous section
+goes to the owner only (it is in review.txt) and a note is printed.
 
 With ``--junit OUT_XML`` a JUnit XML report is also written: one test case per reviewed file (a failure
 carrying that file's findings, or a pass). The reviewed files are those listed in FILES_TXT (one per
@@ -49,7 +53,23 @@ def parse_sections(text):
             body.append(line)
     if header is not None:
         sections.append((header, '\n'.join(body).rstrip()))
-    return [(h, b) for h, b in sections if h.lower() != 'clean']
+    return [(h, b) for h, b in sections if not _is_non_finding(h)]
+
+
+def _is_non_finding(header):
+    h = header.lower()
+    return h == 'clean' or h.startswith('not reviewed')
+
+
+def parse_not_reviewed(text):
+    """Return the file paths listed in the ``### Not reviewed (MAX_FILES=N cap)`` section."""
+    paths, active = [], False
+    for line in text.splitlines():
+        if line.startswith('### '):
+            active = line[4:].strip().lower().startswith('not reviewed')
+        elif active and not line.startswith('VERDICT:') and line.strip():
+            paths.append(line.strip().strip('`'))
+    return paths
 
 
 def read_author_files(path):
@@ -70,12 +90,18 @@ def read_author_files(path):
 def split(review_text, authors):
     """Return {email: report_text} for authors with at least one finding in their own files."""
     sections = parse_sections(review_text)
-    reports = {}
-    for email, files in authors.items():
-        mine = [(h, b) for h, b in sections if any(paths_match(h, f) for f in files)]
-        if mine:
-            reports[email] = '\n\n'.join(f'### {h}\n{b}' for h, b in mine)
-    return reports
+    mine = {}   # email -> [(header, body)]
+    pairs = [(e, f) for e, files in authors.items() for f in files]
+    for header, body in sections:
+        hits = [(e, f) for e, f in pairs if _norm(header) == _norm(f)]
+        if not hits:
+            hits = [(e, f) for e, f in pairs if paths_match(header, f)]
+            if len(hits) > 1:
+                print(f'NOTE: section "{header}" matches {len(hits)} author files ambiguously; owner only.', file=sys.stderr)
+                hits = []
+        for email in sorted({e for e, _ in hits}):
+            mine.setdefault(email, []).append((header, body))
+    return {email: '\n\n'.join(f'### {h}\n{b}' for h, b in secs) for email, secs in mine.items()}
 
 
 def parse_clean(text):
@@ -90,7 +116,7 @@ def parse_clean(text):
 
 
 # Control characters that are not allowed in XML 1.0 documents.
-_XML_ILLEGAL = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f]')
+_XML_ILLEGAL = {c: None for c in (*range(0x00, 0x09), 0x0b, 0x0c, *range(0x0e, 0x20))}   # for str.translate
 
 
 def build_junit(review_text, reviewed_files):
@@ -99,25 +125,30 @@ def build_junit(review_text, reviewed_files):
     Files with a finding section fail; every other file in ``reviewed_files`` or the Clean list passes.
     """
     sections = parse_sections(review_text)
+    skipped = parse_not_reviewed(review_text)
     names = []
-    for p in list(reviewed_files) + parse_clean(review_text) + [h for h, _ in sections]:
+    for p in list(reviewed_files) + parse_clean(review_text) + [h for h, _ in sections] + skipped:
         p = p.strip()
         if p and not any(paths_match(p, n) for n in names):
             names.append(p)
     suite = ET.Element('testsuite', name='claude-functional-review')
-    failures = 0
+    failures = n_skipped = 0
     for path in names:
         classname, _, name = _norm(path).rpartition('/')
         case = ET.SubElement(suite, 'testcase', classname=classname or '.', name=name)
         matching = [b for h, b in sections if paths_match(h, path)]
-        if matching:
+        if not matching and any(paths_match(path, sk) for sk in skipped):
+            ET.SubElement(case, 'skipped', message='not reviewed: MAX_FILES cap')
+            n_skipped += 1
+        elif matching:
             failures += 1
             body = '\n\n'.join(matching)
             count = len(re.findall(r'^- line ', body, flags=re.M)) or 1
             failure = ET.SubElement(case, 'failure', message=f'{count} possible functional error(s)')
-            failure.text = _XML_ILLEGAL.sub('', body)
+            failure.text = body.translate(_XML_ILLEGAL)
     suite.set('tests', str(len(names)))
     suite.set('failures', str(failures))
+    suite.set('skipped', str(n_skipped))
     return ET.tostring(suite, encoding='unicode')
 
 

@@ -166,6 +166,44 @@ class TestJunit:
         assert suite.get("tests") == "0" and suite.get("failures") == "0"
 
 
+class TestNotReviewedSection:
+    REVIEW_SKIPPED = ("### /ws/a.py\n- line 1: x\n\n### Clean\n/ws/b.py\n\n"
+                      "### Not reviewed (MAX_FILES=2 cap)\n/ws/c.py\n/ws/d.py\n\nVERDICT: FAIL\n")
+
+    def test_not_reviewed_is_not_a_finding_for_any_author(self):
+        authors = {"c@x.com": ["/ws/c.py"], "a@x.com": ["/ws/a.py"]}
+        reports = split_review.split(self.REVIEW_SKIPPED, authors)
+        assert list(reports) == ["a@x.com"]
+        assert "Not reviewed" not in reports["a@x.com"]
+
+    def test_parse_not_reviewed_lists_paths(self):
+        assert split_review.parse_not_reviewed(self.REVIEW_SKIPPED) == ["/ws/c.py", "/ws/d.py"]
+
+    def test_junit_marks_skipped_files(self):
+        suite = ET.fromstring(split_review.build_junit(self.REVIEW_SKIPPED, ["/ws/a.py", "/ws/b.py"]))
+        assert suite.get("tests") == "4" and suite.get("failures") == "1" and suite.get("skipped") == "2"
+        skipped = suite.findall("testcase/skipped")
+        assert len(skipped) == 2 and "MAX_FILES" in skipped[0].get("message")
+
+
+class TestAmbiguousRouting:
+    def test_exact_match_wins_over_suffix_matches(self):
+        review = "### /ws/x/test.py\n- line 1: bug\n"
+        authors = {"a@x.com": ["/ws/x/test.py"], "b@x.com": ["/ws/y/x/test.py"]}
+        assert list(split_review.split(review, authors)) == ["a@x.com"]
+
+    def test_ambiguous_suffix_goes_to_owner_only(self, capsys):
+        review = "### test.py\n- line 1: bug\n"
+        authors = {"a@x.com": ["/ws/a/test.py"], "b@x.com": ["/ws/b/test.py"]}
+        assert split_review.split(review, authors) == {}
+        assert "ambiguous" in capsys.readouterr().err
+
+    def test_unique_suffix_still_routes(self):
+        review = "### tests/x/test.py\n- line 1: bug\n"
+        authors = {"a@x.com": ["/ws/tests/x/test.py"], "b@x.com": ["/ws/other/test.py"]}
+        assert list(split_review.split(review, authors)) == ["a@x.com"]
+
+
 class TestMain:
     def test_writes_reports_index_and_junit(self, tmp_path):
         review = tmp_path / "review.txt"
@@ -231,7 +269,7 @@ def review_env(tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     stub = bindir / "claude"
-    stub.write_text(STUB_CLAUDE, encoding="utf-8", newline="\n")
+    stub.write_bytes(STUB_CLAUDE.encode("utf-8"))   # write_text(newline=) needs Python 3.10+
     stub.chmod(0o755)
     work = tmp_path / "work"
     work.mkdir()
@@ -239,7 +277,7 @@ def review_env(tmp_path):
     log.write_text("", encoding="utf-8")
 
     def run(files, **env_overrides):
-        (work / "files.txt").write_text("\n".join(files) + ("\n" if files else ""), encoding="utf-8", newline="\n")
+        (work / "files.txt").write_bytes(("\n".join(files) + ("\n" if files else "")).encode("utf-8"))
         env = {k: v for k, v in os.environ.items()
                if k not in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "P4PASSWD", "FILES_LIST", "BATCH_SIZE",
                             "MAX_FILES", "SELFTEST", "REVIEW_RULES_FILE", "BASE_REF")}
@@ -297,11 +335,29 @@ class TestRunReview:
 
     def test_max_files_truncates_loudly(self, review_env):
         result = review_env([f"f{i}.py" for i in range(5)], MAX_FILES="3", SELFTEST="0")
-        assert result.returncode == 0
+        assert result.returncode == 3                             # reviewed, no findings, but files were skipped
         assert "NOT reviewed" in result.stderr
         assert "f3.py" in result.stderr and "f4.py" in result.stderr
         reviewed = (review_env.work / "reviewed_files.txt").read_text(encoding="utf-8").split()
         assert reviewed == ["f0.py", "f1.py", "f2.py"]
+
+    def test_max_files_skipped_files_are_listed_in_review_txt_outside_clean(self, review_env):
+        review_env([f"f{i}.py" for i in range(5)], MAX_FILES="3", SELFTEST="0")
+        review = (review_env.work / "review.txt").read_text(encoding="utf-8")
+        head, _, tail = review.partition("### Not reviewed (MAX_FILES=3 cap)")
+        assert tail, review
+        assert "f3.py" in tail and "f4.py" in tail and "f3.py" not in head
+        assert review.rstrip().splitlines()[-1] == "VERDICT: PASS"   # findings verdict is unchanged
+
+    def test_max_files_with_findings_still_exits_1_and_lists_skipped(self, review_env):
+        result = review_env([f"f{i}.py" for i in range(5)], MAX_FILES="3", SELFTEST="0", STUB_FLAG="f0.py")
+        assert result.returncode == 1
+        assert "### Not reviewed" in (review_env.work / "review.txt").read_text(encoding="utf-8")
+
+    def test_no_skipped_section_when_cap_not_hit(self, review_env):
+        result = review_env(["a.py"], MAX_FILES="3", SELFTEST="0")
+        assert result.returncode == 0
+        assert "Not reviewed" not in (review_env.work / "review.txt").read_text(encoding="utf-8")
 
     def test_max_files_zero_is_unlimited(self, review_env):
         result = review_env([f"f{i}.py" for i in range(30)], MAX_FILES="0", SELFTEST="0")
@@ -336,6 +392,24 @@ class TestRunReview:
         review = (review_env.work / "review.txt").read_text(encoding="utf-8")
         assert token not in review and token not in result.stdout and token not in result.stderr
         assert "[REDACTED]" in review
+
+    def test_p4_ticket_is_not_handed_to_claude_and_is_never_in_output(self, review_env):
+        ticket = "ABCDEF0123456789ABCDEF0123456789"
+        result = review_env(["a.py"], SELFTEST="0", P4_TICKET=ticket, STUB_ECHO_ENV="P4_TICKET")
+        review = (review_env.work / "review.txt").read_text(encoding="utf-8")
+        assert "leaked: \n" in review + "\n"                        # the stub saw an empty P4_TICKET
+        assert ticket not in review and ticket not in result.stdout and ticket not in result.stderr
+
+    def test_any_secret_looking_variable_is_removed_from_claude_environment(self, review_env):
+        for name in ("MY_DEPLOY_SECRET", "SOME_PASSWORD", "P4PASSWD"):
+            review_env(["a.py"], SELFTEST="0", **{name: "supersecretvalue123", "STUB_ECHO_ENV": name})
+            review = (review_env.work / "review.txt").read_text(encoding="utf-8")
+            assert "supersecretvalue123" not in review, name
+
+    def test_claudes_own_credential_is_still_passed(self, review_env):
+        token = "sk-ant-oat01-TESTTOKENVALUE1234567890"
+        review_env(["a.py"], SELFTEST="0", CLAUDE_CODE_OAUTH_TOKEN=token, STUB_ECHO_ENV="CLAUDE_CODE_OAUTH_TOKEN")
+        assert "leaked: [REDACTED]" in (review_env.work / "review.txt").read_text(encoding="utf-8")
 
     def test_short_secret_values_are_not_treated_as_secrets(self, review_env):
         result = review_env(["a.py"], SELFTEST="0", P4PASSWD="a", STUB_ECHO_ENV="P4PASSWD")
@@ -419,7 +493,7 @@ class TestAllowedToolsGuard:
 
     def test_claude_is_invoked_in_one_place_only(self):
         source = RUN_REVIEW.read_text(encoding="utf-8")
-        assert len(re.findall(r"^\s*claude\s", source, flags=re.M)) == 1
+        assert len(re.findall(r"^\s*(?:env\s.*\s)?claude\s+-p\s", source, flags=re.M)) == 1
 
     def test_jenkinsfiles_do_not_widen_the_tools(self):
         for name in ("Jenkinsfile", "Jenkinsfile_Perforce", "Dockerfile"):

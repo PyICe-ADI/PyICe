@@ -13,7 +13,8 @@
 #                   (for Perforce or any non-git workspace).
 #   BATCH_SIZE      files per claude run. Default: 20
 #   MAX_FILES       safety cap on files per script run; 0 = unlimited. Default: 200. Files beyond
-#                   the cap are NOT reviewed and are listed loudly in the output. Callers that need
+#                   the cap are NOT reviewed: they are listed in a "### Not reviewed" section of review.txt
+#                   and the run exits 3 (or 1 if findings were reported). Callers that need
 #                   carry-over (the Perforce Jenkinsfile) limit the list themselves before calling.
 #   REVIEW_RULES_FILE  optional project-specific extra review rules (markdown). Default:
 #                   ./pyice_review_rules.md if it exists. See review_rules.example.md.
@@ -24,6 +25,7 @@
 # reviewed_files.txt (the files actually reviewed) and, only if the self-test fails, selftest_failed.txt.
 # Exit: 0 = all reviewed, no likely bugs (or nothing to review)
 #       1 = review completed and found likely bugs
+#       3 = review completed, no likely bugs, but MAX_FILES left some files unreviewed (listed in review.txt)
 #       2 = setup error, failed self-test, or the review could not be completed (treat as "not reviewed")
 set -euo pipefail
 # Git Bash on Windows rewrites arguments starting with "/" (like /python-functional-review) into paths.
@@ -54,7 +56,9 @@ if [[ ${#FILES[@]} -eq 0 ]]; then
   echo "No Python files to review since $BASE_REF. Nothing to review."
   exit 0
 fi
+SKIPPED=()
 if (( MAX_FILES > 0 && ${#FILES[@]} > MAX_FILES )); then
+  SKIPPED=("${FILES[@]:MAX_FILES}")
   echo "WARNING: ${#FILES[@]} files found; MAX_FILES=$MAX_FILES. These are NOT reviewed:" >&2
   printf '  %s\n' "${FILES[@]:MAX_FILES}" >&2
   FILES=("${FILES[@]:0:MAX_FILES}")
@@ -78,11 +82,19 @@ elif [[ -n "${REVIEW_RULES_FILE:-}" ]]; then
 fi
 
 # Secrets in the environment (Read can open /proc/self/environ) must never reach review.txt, the console,
-# the archived artifacts or emails. Exact values are replaced; encoded or split copies are not caught.
+# the archived artifacts or emails. Two layers:
+#  1. claude is started without every secret-looking variable it does not need (see run_claude);
+#  2. the output is scrubbed of the exact value of every variable whose name matches SECRET_NAME_RE
+#     (value of 8+ characters). Encoded or split copies are not caught.
+SECRET_NAME_RE='TOKEN|TICKET|PASSWORD|PASSWD|SECRET|KEY'
+CLAUDE_CREDENTIALS=" CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY "   # the model's own login: the CLI needs these
+secret_vars() {   # names of secret-looking environment variables
+  compgen -e | grep -E "$SECRET_NAME_RE" || true
+}
 scrub_secrets() {
   local f="$1" content v val
   content="$(cat "$f"; printf x)"; content="${content%x}"
-  for v in CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY P4PASSWD; do
+  for v in $(secret_vars); do
     val="${!v:-}"
     if (( ${#val} >= 8 )); then content="${content//"$val"/[REDACTED]}"; fi
   done
@@ -97,7 +109,11 @@ trap 'rm -f "$OUT" "$BATCH_FILE"; rm -rf "$SELFTEST_DIR"' EXIT
 # The only place claude is invoked. Read-only tools only: the model never executes the code under review.
 # (Tests assert that this allow-list stays exactly Read,Grep,Glob.)
 run_claude() {
-  claude -p "$1" \
+  local unset_args=() v
+  for v in $(secret_vars); do
+    [[ "$CLAUDE_CREDENTIALS" == *" $v "* ]] || unset_args+=(-u "$v")   # P4_TICKET, P4PASSWD, ... are not the model's business
+  done
+  env ${unset_args[@]+"${unset_args[@]}"} claude -p "$1" \
     --allowedTools "Read,Grep,Glob" \
     --max-turns 60 \
     --output-format text > "$OUT"
@@ -162,9 +178,15 @@ for (( i = 0; i < TOTAL; i += BATCH_SIZE )); do
   echo >> review.txt
 done
 
-echo "VERDICT: $OVERALL" | tee -a review.txt
-if [[ "$OVERALL" == "PASS" ]]; then
-  exit 0
+if (( ${#SKIPPED[@]} > 0 )); then
+  # Visible in the archived report; kept out of the Clean list so it is never read as "reviewed and fine".
+  { echo "### Not reviewed (MAX_FILES=$MAX_FILES cap)"; printf '%s\n' "${SKIPPED[@]}"; echo; } | tee -a review.txt
+  echo "WARNING: ${#SKIPPED[@]} file(s) were NOT reviewed because of the MAX_FILES cap (listed in review.txt)." >&2
 fi
-echo "Review reported likely functional errors (see review.txt)." >&2
-exit 1
+echo "VERDICT: $OVERALL" | tee -a review.txt
+if [[ "$OVERALL" != "PASS" ]]; then
+  echo "Review reported likely functional errors (see review.txt)." >&2
+  exit 1
+fi
+(( ${#SKIPPED[@]} == 0 )) || exit 3
+exit 0

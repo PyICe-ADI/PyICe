@@ -98,7 +98,7 @@ jobs:
       - name: Run golden fixtures (fixtures and checker from base, code from pr)
         run: |
           python base/Tests/code_review_ci/run_golden.py \
-            --code pr/PyICE/plugins/code_review_ci \
+            --code pr/PyICe/plugins/code_review_ci \
             --fixtures base/Tests/code_review_ci/fixtures \
             --attempts 2 \
             --log "$GITHUB_WORKSPACE/golden_review.log"
