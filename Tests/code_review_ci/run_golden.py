@@ -121,6 +121,7 @@ def main(argv=None):
     split_review = _load_split_review(code_dir)
 
     all_logs = []
+    problems = ["no attempts were run"]
     for attempt in range(1, args.attempts + 1):
         problems, log = one_attempt(code_dir, fixtures_dir, manifest, split_review)
         all_logs.append(f"##### attempt {attempt}\n{log}\n" + ("PROBLEMS:\n" + "\n".join(problems) if problems else "OK"))

@@ -28,6 +28,8 @@
 #       3 = review completed, no likely bugs, but MAX_FILES left some files unreviewed (listed in review.txt)
 #       2 = setup error, failed self-test, or the review could not be completed (treat as "not reviewed")
 set -euo pipefail
+# mapfile and the array handling below need bash 4+ (the Docker image has 5; macOS ships 3.2).
+(( ${BASH_VERSINFO[0]} >= 4 )) || { echo "run_review.sh needs bash 4 or newer (found ${BASH_VERSION})." >&2; exit 2; }
 # Git Bash on Windows rewrites arguments starting with "/" (like /python-functional-review) into paths.
 export MSYS_NO_PATHCONV=1
 

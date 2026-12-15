@@ -266,9 +266,21 @@ done < "$list"
 if (( fail )); then echo "VERDICT: FAIL"; else echo "VERDICT: PASS"; fi
 """
 
+def _bash_major():
+    """Major version of the bash on PATH, or 0 if there is none that works (e.g. the Windows WSL stub)."""
+    exe = shutil.which("bash")
+    if exe is None:
+        return 0
+    try:
+        out = subprocess.run([exe, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=30)
+        return int(out.stdout.strip()) if out.returncode == 0 else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
 requires_posix_bash = pytest.mark.skipif(
-    (sys.platform == "win32" and not os.environ.get("PYICE_TEST_REVIEW_SH")) or shutil.which("bash") is None,
-    reason="run_review.sh tests need a POSIX bash (set PYICE_TEST_REVIEW_SH=1 to force with Git Bash)",
+    (sys.platform == "win32" and not os.environ.get("PYICE_TEST_REVIEW_SH")) or _bash_major() < 4,
+    reason="run_review.sh tests need bash 4+ (macOS ships 3.2; set PYICE_TEST_REVIEW_SH=1 to force Git Bash on Windows)",
 )
 
 
@@ -524,7 +536,7 @@ class TestRepositoryHygiene:
     def test_shell_script_has_lf_endings_and_parses(self):
         data = RUN_REVIEW.read_bytes()
         assert b"\r" not in data, "run_review.sh must use LF line endings (it runs in a Linux container)"
-        if shutil.which("bash"):
+        if _bash_major() >= 4 and (sys.platform != "win32" or os.environ.get("PYICE_TEST_REVIEW_SH")):
             result = subprocess.run(["bash", "-n", str(RUN_REVIEW)], capture_output=True, text=True)
             assert result.returncode == 0, result.stderr
 
