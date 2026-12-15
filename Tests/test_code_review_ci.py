@@ -538,6 +538,16 @@ class TestRepositoryHygiene:
         assert "p4 -ztag where '${" not in text and "p4 user -o '${" not in text
         assert 'where "$REVIEW_DEPOT_PATH"' in text and 'user -o "$REVIEW_P4_USER"' in text
 
+    def test_no_hard_coded_company_mail_domain_in_the_jobs(self):
+        for name in ("Jenkinsfile", "Jenkinsfile_Perforce", "Dockerfile", "run_review.sh", "split_review.py"):
+            text = (PLUGIN_DIR / name).read_text(encoding="utf-8")
+            assert "analog.com" not in text, f"{name} must not hard-code a mail domain"
+
+    def test_email_domain_fallback_is_a_blank_by_default_parameter(self):
+        text = (PLUGIN_DIR / "Jenkinsfile_Perforce").read_text(encoding="utf-8")
+        assert re.search(r"string\(name: 'DEFAULT_EMAIL_DOMAIN', defaultValue: ''", text)
+        assert "params.DEFAULT_EMAIL_DOMAIN" in text
+
     def test_describe_line_regex_handles_spaces(self):
         # Mirrors the Groovy regex in Jenkinsfile_Perforce (parseDescribeFileLine).
         pattern = re.compile(r"^\.\.\. (//.+)#(\d+) (\S+)$")

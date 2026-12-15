@@ -81,6 +81,7 @@ Then in Jenkins:
 | Parameter | Meaning |
 |-----------|---------|
 | `OWNER_EMAIL` | Gets the full report on findings, and a notice if the job itself fails. Blank means only the commit authors are emailed. |
+| `DEFAULT_EMAIL_DOMAIN` | Blank by default. Mail domain used to build `<p4 user>@<domain>` for authors whose p4 user spec has no `Email:`. With it blank those authors are not emailed (their files are still reviewed and reported to the owner). |
 | `FILES_OVERRIDE` | Manual run: comma-separated workspace paths to review, for example `tests/foo/test.py`. Skips the Perforce lookup, so only the owner is emailed. The file must be in the job's workspace. |
 | `ADDED_ONLY` | On by default: review only newly added files. Off also reviews edited files. |
 | `START_CHANGELIST` | Review changelists *after* this one, instead of continuing from the last completed review. Use it on the first run if you want older changes reviewed. Ignored once a build has already reviewed past that changelist, so a leftover value can't cause repeat reviews (use `FILES_OVERRIDE` to re-review specific files). |

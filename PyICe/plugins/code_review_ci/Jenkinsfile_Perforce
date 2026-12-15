@@ -9,7 +9,14 @@
 // this file runs them from the installed package. Pin PYICE_SPEC to a tag to control updates.
 //
 // Expects job env: P4_PORT, P4_USER, P4_CLIENT, P4_TICKET, and Jenkins credential CLAUDE_CODE_OAUTH_TOKEN.
-// Adjust the cert mount/bundle path, agent label and timeout below for your site.
+//
+// SITE SETTINGS - everything that depends on where this runs (search for "SITE:" below):
+//   - agent { dockerfile { label ... } }  the Jenkins agent label that has Docker.
+//   - agent { dockerfile { args ... } }   the trust-store mount and NODE_EXTRA_CA_CERTS. They go together: this is
+//                                         a TLS-intercepting proxy's CA bundle. Drop both if you do not have one.
+//   - environment { REQUESTS_CA_BUNDLE }  the same bundle path, for Python tools. Drop it with the mount.
+//   - additionalBuildArgs PYICE_SPEC      which PyICe the image installs (pin a tag in production).
+//   - parameter DEFAULT_EMAIL_DOMAIN      company mail domain for p4 users with no Email set (blank = none).
 //
 // Which files are reviewed: files added (or, with ADDED_ONLY off, changed) in changelists AFTER the last
 // build that completed a review, up to the newest changelist synced into this workspace. The completed
@@ -51,7 +58,10 @@ def lookupEmail(String username) {
     }
     def emailLine = userSpec.readLines().find { it.startsWith('Email:') }
     def email = emailLine?.replaceFirst(/^Email:\s+/, '')
-    return email ?: "${username}@analog.com"
+    if (email) { return email }
+    // No Email in the user spec: build one from the configured domain, or give up (blank) so only the owner is emailed.
+    def domain = params.DEFAULT_EMAIL_DOMAIN?.trim()?.replaceFirst(/^@/, '')
+    return domain ? "${username}@${domain}".toString() : null
 }
 
 // "... //depot/a b/x.py#3 add" -> [path: '//depot/a b/x.py', action: 'add']; null if not a file line.
@@ -161,7 +171,7 @@ def getReviewTargets(int fromCl, int toCl, boolean addedOnly, int maxFiles) {
         if (!clFiles.isEmpty()) {
             if (!emailByUser.containsKey(info.user)) { emailByUser[info.user] = lookupEmail(info.user) }
             if (emailByUser[info.user] == null) {
-                echo "WARNING: unusual user name '${info.user}' in CL ${cl}; its files are reviewed but only the owner is emailed."
+                echo "WARNING: no email address for p4 user '${info.user}' in CL ${cl} (no Email in the user spec and no DEFAULT_EMAIL_DOMAIN, or an unusual user name); its files are reviewed but only the owner is emailed."
             } else {
                 for (p in clFiles) {
                     def line = "${emailByUser[info.user]}\t${p}".toString()
@@ -182,12 +192,14 @@ pipeline {
       filename 'Dockerfile_Review'
       dir 'Jenkins'
       label 'docker'
+      // SITE: label, image source and trust-store settings (see the SITE SETTINGS list at the top).
       additionalBuildArgs '--no-cache --build-arg PYICE_SPEC=git+https://github.com/PyICe-ADI/PyICe'
       args '-e HOME=/tmp -e NODE_EXTRA_CA_CERTS=/tmp/adi_certs/extracted/pem/tls-ca-bundle.pem -v /etc/pki/ca-trust:/tmp/adi_certs/'
     }
   }
   parameters {
     string(name: 'OWNER_EMAIL', defaultValue: '', description: 'Job owner. Gets the full report on findings and a notice if the job fails. Commit authors get only their own files. Blank = authors only.')
+    string(name: 'DEFAULT_EMAIL_DOMAIN', defaultValue: '', description: 'SITE: mail domain (for example example.com) used for p4 users whose user spec has no Email. Blank = no guessing: those authors are not emailed, only the owner is.')
     string(name: 'FILES_OVERRIDE', defaultValue: '', description: 'Manual run: comma-separated workspace paths to review. Skips the Perforce change lookup, so only the job owner is emailed. Does not move the "reviewed through" position.')
     string(name: 'START_CHANGELIST', defaultValue: '', description: 'Review changelists AFTER this one, instead of continuing from the last completed review. Needed on the first run if you want older changes reviewed.')
     string(name: 'MAX_FILES_PER_RUN', defaultValue: '60', description: 'Most files reviewed in one run. Remaining changelists are picked up by the next run (nothing is dropped).')

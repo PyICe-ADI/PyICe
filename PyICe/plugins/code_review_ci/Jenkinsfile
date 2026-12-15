@@ -22,7 +22,8 @@ pipeline {
         dockerfile {
             dir 'PyICe/plugins/code_review_ci'
             label 'docker'
-            // Jenkins mounts the workspace; give git permission to read it. The ADI trust store is mounted and
+            // SITE: the trust-store mount, NODE_EXTRA_CA_CERTS and the agent label are site settings (see
+            // Jenkinsfile_Perforce). Jenkins mounts the workspace; give git permission to read it. The ADI trust store is mounted and
             // NODE_EXTRA_CA_CERTS set next to it (same pair as Jenkinsfile_Perforce) so claude can reach the API
             // through the TLS-intercepting network. Adjust or drop both for a site without interception.
             args '-e HOME=/tmp -e NODE_EXTRA_CA_CERTS=/tmp/adi_certs/extracted/pem/tls-ca-bundle.pem -v /etc/pki/ca-trust:/tmp/adi_certs/'
