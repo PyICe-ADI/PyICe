@@ -124,6 +124,15 @@ def _is_placeholder(text):
 _XML_ILLEGAL = {c: None for c in (*range(0x00, 0x09), 0x0b, 0x0c, *range(0x0e, 0x20))}   # for str.translate
 
 
+def _resolve(path, candidates):
+    """Return the candidate ``path`` refers to: an exact match, else the only suffix match, else None."""
+    for c in candidates:
+        if _norm(c) == _norm(path):
+            return c
+    hits = [c for c in candidates if paths_match(path, c)]
+    return hits[0] if len(hits) == 1 else None
+
+
 def build_junit(review_text, reviewed_files):
     """Return JUnit XML (str) with one test case per reviewed file.
 
@@ -134,15 +143,19 @@ def build_junit(review_text, reviewed_files):
     names = []
     for p in list(reviewed_files) + parse_clean(review_text) + [h for h, _ in sections] + skipped:
         p = p.strip()
-        if p and not any(paths_match(p, n) for n in names):
+        # A path that is ambiguous (a bare name matching several files) gets its own case instead of
+        # silently merging two different files into one.
+        if p and _resolve(p, names) is None:
             names.append(p)
+    section_for = [(_resolve(h, names), b) for h, b in sections]
+    skipped_names = {_resolve(sk, names) for sk in skipped}
     suite = ET.Element('testsuite', name='claude-functional-review')
     failures = n_skipped = 0
     for path in names:
         classname, _, name = _norm(path).rpartition('/')
         case = ET.SubElement(suite, 'testcase', classname=classname or '.', name=name)
-        matching = [b for h, b in sections if paths_match(h, path)]
-        if not matching and any(paths_match(path, sk) for sk in skipped):
+        matching = [b for n, b in section_for if n == path]
+        if not matching and path in skipped_names:
             ET.SubElement(case, 'skipped', message='not reviewed: MAX_FILES cap')
             n_skipped += 1
         elif matching:

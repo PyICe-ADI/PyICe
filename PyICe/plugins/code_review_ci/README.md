@@ -192,6 +192,15 @@ The review text is saved to `review.txt` in the current directory, the files act
   environment variables, and reach Claude only through a list file, never in prompt text.
 - Each run costs tokens, and runs count against the token owner's usage limits.
 
+## Intentional findings in the fixtures
+
+`selftest/selftest_fixture.py` and everything under `Tests/code_review_ci/fixtures/` contain deliberately planted bugs
+(that is what the self-test and the golden test look for). They are excluded from flake8 (`.flake8`), pylint
+(`--ignore-paths` in `lint.yml`) and pyright (`[tool.pyright] exclude`). Static-analysis alerts on them, such as
+"explicit returns mixed with implicit returns" or "possibly unbound", are expected and must not be "fixed": doing so
+would make the self-test fail. If your repository runs CodeQL with default setup, add these two paths to its
+`paths-ignore` (Settings > Code security > CodeQL > configuration), or dismiss those alerts as "used in tests".
+
 ## Tests
 
 `Tests/test_code_review_ci.py` runs in the normal pytest job with no network and no model. It covers

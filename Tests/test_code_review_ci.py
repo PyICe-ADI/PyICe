@@ -170,6 +170,18 @@ class TestJunit:
     def test_real_clean_files_survive_the_placeholder_filter(self):
         assert split_review.parse_clean("### Clean\na.py, `b.py`\nnone_of_it.py\n") == ["a.py", "b.py", "none_of_it.py"]
 
+    def test_same_named_files_in_different_directories_stay_separate_cases(self):
+        review = "### tests/x/test.py\n- line 1: bug\n"
+        suite = ET.fromstring(split_review.build_junit(review, ["/ws/test.py", "/ws/tests/x/test.py"]))
+        assert suite.get("tests") == "2" and suite.get("failures") == "1"
+        failed = [c.get("classname") + "/" + c.get("name") for c in suite.findall("testcase") if c.find("failure") is not None]
+        assert failed == ["/ws/tests/x/test.py"]
+
+    def test_ambiguous_bare_name_gets_its_own_case(self):
+        review = "### test.py\n- line 1: bug\n"
+        suite = ET.fromstring(split_review.build_junit(review, ["/ws/a/test.py", "/ws/b/test.py"]))
+        assert suite.get("tests") == "3" and suite.get("failures") == "1"   # neither real file is blamed
+
     def test_empty_review(self):
         suite = ET.fromstring(split_review.build_junit("", []))
         assert suite.get("tests") == "0" and suite.get("failures") == "0"
@@ -549,6 +561,19 @@ class TestRepositoryHygiene:
         text = (PLUGIN_DIR / "Jenkinsfile_Perforce").read_text(encoding="utf-8")
         assert "p4 -ztag where '${" not in text and "p4 user -o '${" not in text
         assert 'where "$REVIEW_DEPOT_PATH"' in text and 'user -o "$REVIEW_P4_USER"' in text
+
+    def test_git_jenkinsfile_falls_back_when_the_recorded_baseline_is_gone(self):
+        text = (PLUGIN_DIR / "Jenkinsfile").read_text(encoding="utf-8")
+        assert 'git cat-file -e "${REVIEW_BASE_SHA}^{commit}"' in text and "Falling back to HEAD~1" in text
+
+    def test_planted_bug_fixtures_are_excluded_from_static_analysis(self):
+        root = PLUGIN_DIR.parent.parent.parent
+        flake8 = (root / ".flake8").read_text(encoding="utf-8")
+        lint = (root / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
+        pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+        for needle in ("Tests/code_review_ci/fixtures", "PyICe/plugins/code_review_ci/selftest"):
+            assert needle in flake8 and needle in pyproject
+        assert "code_review_ci/fixtures/" in lint and "code_review_ci/selftest/" in lint
 
     def test_no_hard_coded_company_mail_domain_in_the_jobs(self):
         for name in ("Jenkinsfile", "Jenkinsfile_Perforce", "Dockerfile", "run_review.sh", "split_review.py"):

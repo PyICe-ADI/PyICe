@@ -2,6 +2,12 @@
 max-line-length = 127
 max-complexity = 10
 docstring-convention = google
+# Deliberately buggy files for the code-review job's golden/self-test (see PyICe/plugins/code_review_ci/README.md).
+exclude =
+    .git,
+    __pycache__,
+    Tests/code_review_ci/fixtures,
+    PyICe/plugins/code_review_ci/selftest
 per-file-ignores =
     PyICe/lab_instruments/*.py: F405
     PyICe/virtual_instruments.py: F405

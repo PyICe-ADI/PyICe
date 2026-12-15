@@ -85,4 +85,6 @@ jobs:
     - name: Analysing the code with pylint
       run: |
         readarray -d '' files < <(git ls-files -z '*.py')
-        pylint --fail-under=2.0 --fail-on=F,E --ignore=conf.py "${files[@]}"
+        # The code-review job's planted-bug fixtures are intentionally wrong; see PyICe/plugins/code_review_ci/README.md.
+        pylint --fail-under=2.0 --fail-on=F,E --ignore=conf.py \
+          --ignore-paths='^Tests/code_review_ci/fixtures/,^PyICe/plugins/code_review_ci/selftest/' "${files[@]}"

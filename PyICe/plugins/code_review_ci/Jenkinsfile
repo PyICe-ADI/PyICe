@@ -52,6 +52,17 @@ pipeline {
                 script {
                     def env_ = []
                     def baseline = findBaselineCommit()
+                    if (baseline && !params.BASE_REF) {
+                        // History can be rewritten (force push); a recorded sha that is gone would make git diff fail on every run.
+                        def present = 1
+                        withEnv(["REVIEW_BASE_SHA=${baseline}"]) {
+                            present = sh(returnStatus: true, script: 'git cat-file -e "${REVIEW_BASE_SHA}^{commit}"')
+                        }
+                        if (present != 0) {
+                            echo "WARNING: the recorded baseline ${baseline} is not in this repository (history rewritten?). Falling back to HEAD~1; set BASE_REF to review a larger range."
+                            baseline = null
+                        }
+                    }
                     if (params.BASE_REF) { env_ << "BASE_REF=${params.BASE_REF}" }
                     else if (baseline) { echo "Continuing after commit ${baseline} (previous completed review)."; env_ << "BASE_REF=${baseline}" }
                     env_ << "DIFF_FILTER=${params.DIFF_FILTER}"
