@@ -22,14 +22,17 @@ pipeline {
         dockerfile {
             dir 'PyICe/plugins/code_review_ci'
             label 'docker'
-            // Jenkins mounts the workspace; give git permission to read it.
-            args '-e HOME=/tmp'
+            // Jenkins mounts the workspace; give git permission to read it. The ADI trust store is mounted and
+            // NODE_EXTRA_CA_CERTS set next to it (same pair as Jenkinsfile_Perforce) so claude can reach the API
+            // through the TLS-intercepting network. Adjust or drop both for a site without interception.
+            args '-e HOME=/tmp -e NODE_EXTRA_CA_CERTS=/tmp/adi_certs/extracted/pem/tls-ca-bundle.pem -v /etc/pki/ca-trust:/tmp/adi_certs/'
         }
     }
     options { timeout(time: 60, unit: 'MINUTES') }
     parameters {
         string(name: 'BASE_REF', defaultValue: '', description: 'Diff against this commit. Blank = the commit the last completed review went through (see build descriptions), else HEAD~1')
         string(name: 'DIFF_FILTER', defaultValue: 'A', description: 'git diff-filter letters: A=added, M=modified')
+        string(name: 'MAX_FILES', defaultValue: '', description: 'Most files reviewed in one run. Blank = the script default (200). Files beyond the cap are listed under "Not reviewed" in review.txt and the build is UNSTABLE; this job does not carry them over.')
     }
     environment {
         CLAUDE_CODE_OAUTH_TOKEN = credentials('CLAUDE_CODE_OAUTH_TOKEN')
@@ -51,6 +54,10 @@ pipeline {
                     if (params.BASE_REF) { env_ << "BASE_REF=${params.BASE_REF}" }
                     else if (baseline) { echo "Continuing after commit ${baseline} (previous completed review)."; env_ << "BASE_REF=${baseline}" }
                     env_ << "DIFF_FILTER=${params.DIFF_FILTER}"
+                    if (params.MAX_FILES?.trim()) {
+                        if (!(params.MAX_FILES.trim() ==~ /\d+/)) { error("MAX_FILES must be a whole number, got '${params.MAX_FILES}'") }
+                        env_ << "MAX_FILES=${params.MAX_FILES.trim()}"
+                    }
                     withEnv(env_) {
                         // Exit 1 (bugs found) marks UNSTABLE rather than failing hard; exit 2 (setup) fails.
                         def rc = sh(returnStatus: true, script: 'bash PyICe/plugins/code_review_ci/run_review.sh')
