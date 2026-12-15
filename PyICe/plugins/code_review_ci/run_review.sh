@@ -37,6 +37,10 @@ DIFF_FILTER="${DIFF_FILTER:-A}"
 BATCH_SIZE="${BATCH_SIZE:-20}"
 MAX_FILES="${MAX_FILES:-200}"
 rm -f selftest_failed.txt   # stale marker from an earlier run in this workspace
+# Start every run with empty outputs: a "nothing to review" exit must not leave callers (split_review, archiving)
+# without the files, or reading the previous run's results from a reused workspace.
+: > review.txt
+: > reviewed_files.txt
 
 [[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ]] || echo "Note: no CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY set; relying on existing claude login." >&2
 [[ -f "$SKILL_SRC" ]] || { echo "Missing $SKILL_SRC" >&2; exit 2; }
