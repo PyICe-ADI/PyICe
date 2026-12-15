@@ -161,6 +161,15 @@ class TestJunit:
         suite = ET.fromstring(split_review.build_junit("### Clean\na.py, b.py\nVERDICT: PASS\n", ["a.py", "b.py"]))
         assert suite.get("tests") == "2" and suite.get("failures") == "0"
 
+    def test_none_placeholder_under_clean_is_not_a_file(self):
+        review = "### a.py\n- line 1: x\n\n### Clean\n(none)\n\nVERDICT: FAIL\n"
+        assert split_review.parse_clean(review) == []
+        suite = ET.fromstring(split_review.build_junit(review, ["a.py"]))
+        assert suite.get("tests") == "1"
+
+    def test_real_clean_files_survive_the_placeholder_filter(self):
+        assert split_review.parse_clean("### Clean\na.py, `b.py`\nnone_of_it.py\n") == ["a.py", "b.py", "none_of_it.py"]
+
     def test_empty_review(self):
         suite = ET.fromstring(split_review.build_junit("", []))
         assert suite.get("tests") == "0" and suite.get("failures") == "0"

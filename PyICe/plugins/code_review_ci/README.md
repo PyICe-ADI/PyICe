@@ -124,7 +124,10 @@ belongs in the linters.
 
 `Jenkinsfile` is the git version. It builds the image from this folder, gets files from
 `git diff`, installs the skill from the repo, and marks the build UNSTABLE on findings. It does not
-send per-author emails. It uses the same `CLAUDE_CODE_OAUTH_TOKEN` credential.
+send per-author emails. It uses the same `CLAUDE_CODE_OAUTH_TOKEN` credential. Its agent `args` mount the
+ADI trust store and set `NODE_EXTRA_CA_CERTS` next to it (the same pair as the Perforce version); change or
+drop them for a site without a TLS-intercepting proxy. `BASE_REF`, `DIFF_FILTER` and `MAX_FILES` are
+build parameters.
 
 Like the Perforce version, it records the reviewed commit in the build description
 (`Reviewed through commit <sha>`) and continues from there, rather than relying on

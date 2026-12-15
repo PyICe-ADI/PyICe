@@ -111,8 +111,13 @@ def parse_clean(text):
         if line.startswith('### '):
             in_clean = line[4:].strip().lower() == 'clean'
         elif in_clean and not line.startswith('VERDICT:'):
-            paths.extend(p.strip().strip('`') for p in line.split(',') if p.strip())
+            paths.extend(p for p in (p.strip().strip('`') for p in line.split(',')) if p and not _is_placeholder(p))
     return paths
+
+
+def _is_placeholder(text):
+    """The model writes e.g. ``(none)`` under Clean when nothing was clean; that is not a file."""
+    return text.strip('()[]*_ ').lower() in ('none', 'n/a', 'nothing', '-')
 
 
 # Control characters that are not allowed in XML 1.0 documents.
