@@ -521,7 +521,8 @@ class htx9011(scpi_instrument):
         return self._add_channel(new_channel)
 
     def _set_dvcc(self, voltage):
-        self.get_interface().write(f'VOLT:DVCC {voltage}')
+        # Firmware rejects arguments longer than 9 chars (e.g. 3.3000000000000003).
+        self.get_interface().write(f'VOLT:DVCC {float(voltage):.4f}')
     # def resync(self):
         # self._twi.init_i2c()
 
@@ -567,8 +568,10 @@ class htx9011(scpi_instrument):
         write_str = f':SETPin:{value_str}(@{pin});:SETPin?(@{pin});'
         self.get_interface().write(write_str)
         ret_str = self.get_interface().readline()
+        # Firmware reads back 1/0 for pins driven H/L.
+        expected = {'H': '1', 'L': '0'}.get(value_str, value_str)
         if not self._pin_response_valid(ret_str) or (
-                ret_str[2] != str(value).upper()):
+                ret_str[2] != expected):
             self._write_pin(pin, value, tries + 1, ret_str)
 
     def _read_pin_setting(self, pin, tries=0, ret_str=None):
@@ -580,7 +583,7 @@ class htx9011(scpi_instrument):
         ret_str = self.get_interface().readline()
         if not self._pin_response_valid(ret_str):
             # self.resync()
-            self._read_pin_setting(pin, tries + 1, ret_str)
+            return self._read_pin_setting(pin, tries + 1, ret_str)
         try:
             ret_val = int(ret_str[2])
         except BaseException:
@@ -1112,9 +1115,9 @@ class htx9011(scpi_instrument):
             _previous_count = _read_pcint_count(ch)  # noqa: F841 Flush
             ch.set_attribute('INTERRUPT_COUNT_ACCUM', value)
 
-        def _read_pcint_captured_value(ch):
+        def _read_pcint_captured_value():
             result = self.get_interface().ask('INTErrupt:PCINT:GETAll?')
-            return (int(result) >> ch) & 1
+            return (int(result) >> pcint_number) & 1
 
         def _write_pcint_capture(value):
             value = value.upper()
@@ -1162,11 +1165,15 @@ class htx9011(scpi_instrument):
         self._add_channel(readback_channel)
         capture_channel = channel(
             name=f"{channel_name}_capture_control",
-            write_function=lambda: None)  # temporary
-        capture_channel._write = lambda: _write_pcint_capture(pcint_number)
+            write_function=lambda value: _write_pcint_capture(value))
         capture_channel.add_preset('ARM', f"Arm the {channel_name} channel.")
         capture_channel.set_attribute('INTERRUPT_NUMBER', pcint_number)
         self.add_channel(capture_channel)
+        captured_value_channel = channel(
+            name=f'{channel_name}_captured_value',
+            read_function=_read_pcint_captured_value)
+        captured_value_channel.set_attribute('INTERRUPT_NUMBER', pcint_number)
+        self.add_channel(captured_value_channel)
         capture_status_channel = channel(
             name=f'{channel_name}_capture_status',
             read_function=lambda: None)
@@ -1206,7 +1213,7 @@ class htx9011(scpi_instrument):
         if value >= 1.51 or value <= -0.01:
             raise Exception(f'\n\nBad value for HTX9011 servo: {value}.\n\n')
         self.get_interface().write(
-            f'PWM:COMPare ({self.pwm_pins[servo_number]},{value * 2000 + 2000})')
+            f'PWM:COMPare ({self.pwm_pins[servo_number]},{int(round(value * 2000 + 2000))})')
 
     def get_system_version(self):
         """This just returns the SCPI version:1999.0.
@@ -1573,7 +1580,7 @@ class PCF8574_on_ConfiguratorXT(instrument):
         Raises:
             ValueError: If the provided value is out of range or invalid.
         """
-        if isinstance(data8, int) and data8 > 0 and data8 <= 255:
+        if isinstance(data8, int) and data8 >= 0 and data8 <= 255:
             return self.get_interface().write(f"GPIOX:WRI {data8:02x}")
         else:
             raise ValueError(f"Unable to write {repr(data8)} to Configurator XT GPIO expander port. "
@@ -1682,9 +1689,9 @@ class PCF8574_on_ConfiguratorXT(instrument):
         """
         unknown_pins = set(pin_list) - self.valid_pin_names_set
         if unknown_pins:
-            unknown_pins_str = ", ".join(list(unknown_pins).sort())
+            unknown_pins_str = ", ".join(sorted(unknown_pins))
             raise ValueError("Called ConfiguratorXT GPIO expander set_pins() "
                              "with non-existent pins {}.\nValid values are: "
-                             f'{unknown_pins_str, ", ".join(self.valid_pin_names)}')
+                             f'{unknown_pins_str}; {", ".join(self.valid_pin_names)}')
         # We get here if all pin names in pin_list are OK.
         return True
