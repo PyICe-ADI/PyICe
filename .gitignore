@@ -5,3 +5,10 @@ venv/
 PyICePad/PyICepad++.bat
 env/
 PyICe/_version.py
+
+# Code review CI artifacts
+review.txt
+review_files.txt
+author_files.tsv
+review_by_author/
+.claude/skills/

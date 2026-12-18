@@ -1,0 +1,106 @@
+// The reviewed commit is recorded in the build description ("Reviewed through commit <sha>"), as the Perforce
+// variant does, instead of relying on GIT_PREVIOUS_SUCCESSFUL_COMMIT (which depends on how the Git plugin treats
+// UNSTABLE builds, and findings deliberately end a build UNSTABLE).
+def findBaselineCommit() {
+    def prefix = 'Reviewed through commit '
+    def build = currentBuild.previousBuild
+    int guard = 0
+    while (build != null && guard < 1000) {
+        def desc = build.description
+        if (desc != null && desc.startsWith(prefix)) {
+            def sha = desc.substring(prefix.length()).trim().split(' ')[0]
+            if (sha ==~ /[0-9a-f]{7,64}/) { return sha }
+        }
+        build = build.previousBuild
+        guard++
+    }
+    return null
+}
+
+pipeline {
+    agent {
+        dockerfile {
+            dir 'PyICe/plugins/code_review_ci'
+            label 'docker'
+            // SITE: the trust-store mount, NODE_EXTRA_CA_CERTS and the agent label are site settings (see
+            // Jenkinsfile_Perforce). Jenkins mounts the workspace; give git permission to read it. The ADI trust store is mounted and
+            // NODE_EXTRA_CA_CERTS set next to it (same pair as Jenkinsfile_Perforce) so claude can reach the API
+            // through the TLS-intercepting network. Adjust or drop both for a site without interception.
+            args '-e HOME=/tmp -e NODE_EXTRA_CA_CERTS=/tmp/adi_certs/extracted/pem/tls-ca-bundle.pem -v /etc/pki/ca-trust:/tmp/adi_certs/'
+        }
+    }
+    options { timeout(time: 60, unit: 'MINUTES') }
+    parameters {
+        string(name: 'BASE_REF', defaultValue: '', description: 'Diff against this commit. Blank = the commit the last completed review went through (see build descriptions), else HEAD~1')
+        string(name: 'DIFF_FILTER', defaultValue: 'A', description: 'git diff-filter letters: A=added, M=modified')
+        string(name: 'MAX_FILES', defaultValue: '', description: 'Most files reviewed in one run. Blank = the script default (200). Files beyond the cap are listed under "Not reviewed" in review.txt and the build is UNSTABLE; this job does not carry them over.')
+    }
+    environment {
+        CLAUDE_CODE_OAUTH_TOKEN = credentials('CLAUDE_CODE_OAUTH_TOKEN')
+    }
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                // Need history back to the previous successful commit.
+                sh 'git fetch --unshallow || true'
+                sh 'git config --global --add safe.directory "$WORKSPACE"'
+            }
+        }
+        stage('Claude functional review') {
+            steps {
+                script {
+                    def env_ = []
+                    def baseline = findBaselineCommit()
+                    if (baseline && !params.BASE_REF) {
+                        // History can be rewritten (force push); a recorded sha that is gone would make git diff fail on every run.
+                        def present = 1
+                        withEnv(["REVIEW_BASE_SHA=${baseline}"]) {
+                            present = sh(returnStatus: true, script: 'git cat-file -e "${REVIEW_BASE_SHA}^{commit}"')
+                        }
+                        if (present != 0) {
+                            echo "WARNING: the recorded baseline ${baseline} is not in this repository (history rewritten?). Falling back to HEAD~1; set BASE_REF to review a larger range."
+                            baseline = null
+                        }
+                    }
+                    if (params.BASE_REF) { env_ << "BASE_REF=${params.BASE_REF}" }
+                    else if (baseline) { echo "Continuing after commit ${baseline} (previous completed review)."; env_ << "BASE_REF=${baseline}" }
+                    env_ << "DIFF_FILTER=${params.DIFF_FILTER}"
+                    if (params.MAX_FILES?.trim()) {
+                        if (!(params.MAX_FILES.trim() ==~ /\d+/)) { error("MAX_FILES must be a whole number, got '${params.MAX_FILES}'") }
+                        env_ << "MAX_FILES=${params.MAX_FILES.trim()}"
+                    }
+                    withEnv(env_) {
+                        // Exit 1 (bugs found) marks UNSTABLE rather than failing hard; exit 2 (setup) fails.
+                        def rc = sh(returnStatus: true, script: 'bash PyICe/plugins/code_review_ci/run_review.sh')
+                        if (rc == 0 || rc == 1 || rc == 3) {
+                            env.REVIEW_COMPLETED = 'true'
+                            // A run with an explicit BASE_REF is a manual re-review; it still moves the baseline to HEAD.
+                            currentBuild.description = 'Reviewed through commit ' + sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                        }
+                        if (rc == 1) { unstable('Claude found likely functional errors; see review.txt') }
+                        else if (rc == 3) { unstable('Some files were not reviewed because of the MAX_FILES cap; see review.txt. This job does not carry them over: raise MAX_FILES or set BASE_REF to cover them.') }
+                        else if (rc != 0) { error("run_review.sh failed with exit code ${rc}") }
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            script {
+                // Per-file results in Jenkins (counts, per-file pass/fail, trend). Only for a review that ran to completion.
+                if (env.REVIEW_COMPLETED == 'true') {
+                    try {
+                        sh 'python PyICe/plugins/code_review_ci/split_review.py review.txt author_files.tsv review_by_author --junit review_junit.xml --files reviewed_files.txt'
+                        // unstable() above already marks the build; don't let junit double-report.
+                        junit allowEmptyResults: true, skipMarkingBuildUnstable: true, testResults: 'review_junit.xml'
+                    } catch (err) {
+                        echo "WARNING: could not produce the JUnit report (${err.message}). The review itself is in review.txt."
+                    }
+                }
+            }
+            archiveArtifacts artifacts: 'review.txt, reviewed_files.txt, review_junit.xml, selftest_failed.txt', allowEmptyArchive: true
+        }
+    }
+}

@@ -155,6 +155,8 @@ filterwarnings = [
 # ============================================================================
 [tool.pyright]
 typeCheckingMode = "off"
+# These fixtures contain deliberately planted bugs for the code-review golden test; they must not be "fixed".
+exclude = ["Tests/code_review_ci/fixtures", "PyICe/plugins/code_review_ci/selftest", "**/node_modules", "**/__pycache__"]
 reportUndefinedVariable = "error"
 reportUnboundVariable = "error"
 reportPossiblyUnboundVariable = "error"
